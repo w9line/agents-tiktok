@@ -2,15 +2,15 @@
 
 Ordered by what blocks the most value.
 
-1. **Live collection spike (blocking everything downstream).** External network
-   access was unavailable. No request has been made to TikTok from this
-   project. Required before any coverage statement: several queries, pages and
-   cursors actually observed, timing, error rates, fields that came back
-   empty, and whether an empty body was an HTTP-success shell (per the project
-   skill, that is "no results", not proof of a signature requirement).
-2. **Collector behind `Transport`.** The payload shape in `sources.py`
-   (`{"videos": [{..., "comments": [...]}]}`) is this project's own
-   normalised shape, *not* a documented TikTok response.
+1. **TikTok video search/discovery.** Not implemented or claimed working. The
+   live adapter accepts a known numeric video ID and collects only comments and
+   replies. A future search collector needs its own read-only spike, coverage
+   observations and bounded pagination tests.
+2. **Live comment endpoint stability and coverage.** The current public
+   comment-list and reply-list routes were verified with a small live smoke
+   test. They are unofficial and may change, rate-limit or return incomplete
+   results; profiles cap pages, comment counts, reply threads and requests.
+   Persisted cursors/errors describe observed coverage, not all TikTok comments.
 3. **Research API eligibility.** TikTok Research API access is restricted to
    approved research use. Whether this service qualifies is unresolved; do not
    assume it.
