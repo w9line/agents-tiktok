@@ -11,6 +11,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
+from .discovery import DiscoveryError
 from .models import CollectionBatch
 from .repository import IngestStats, Repository
 from .sources import SEARCH_PROFILES, SourceAdapter
@@ -70,14 +71,27 @@ def run_job(
 
     try:
         batches: list[CollectionBatch] = adapter.search(query, profile)
+    except DiscoveryError as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        repo.finish_run(
+            run_id,
+            "failed",
+            pages_fetched=exc.pages_fetched,
+            error=error,
+            meta={"discovery_router": exc.as_dict()},
+        )
+        return JobOutcome(run_id, "failed", IngestStats(), exc.pages_fetched, error)
     except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
-        repo.finish_run(run_id, "failed", error=f"{type(exc).__name__}: {exc}")
-        return JobOutcome(run_id, "failed", IngestStats(), 0, f"{type(exc).__name__}: {exc}")
+        error = f"{type(exc).__name__}: {exc}"
+        repo.finish_run(run_id, "failed", error=error)
+        return JobOutcome(run_id, "failed", IngestStats(), 0, error)
 
     for batch in batches:
-        # Record observed source coverage before persistence. A database failure
-        # must not erase the pages/cursors that were already fetched.
+        # Include pages observed by failed providers before a successful fallback.
+        # The router trace is attached once, to the first returned batch.
         pages += batch.pages_fetched
+        route_trace = batch.meta.get("discovery_router", {})
+        pages += int(route_trace.get("pages_fetched_failed_attempts", 0))
         batch_meta.append(batch.meta)
         batch_errors.extend(batch.errors)
         try:

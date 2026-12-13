@@ -86,8 +86,16 @@ class TikTokAdapter:
         pages = 0
         while pages < cfg["max_pages"]:
             payload, cursor = self._transport(query, cursor, cfg["page_size"])
+            if not isinstance(payload, dict):
+                raise ValueError("search response must be an object")
+            if "videos" not in payload or not isinstance(payload["videos"], list):
+                raise ValueError("search response must include a videos list")
             pages += 1
-            videos = [self._to_video(raw, cfg["max_comments_per_video"]) for raw in payload.get("videos", [])]
+            videos = []
+            for raw in payload["videos"]:
+                if not isinstance(raw, dict) or raw.get("id") in (None, ""):
+                    raise ValueError("search response contains a video without an ID")
+                videos.append(self._to_video(raw, cfg["max_comments_per_video"]))
             batches.append(
                 CollectionBatch(
                     videos=tuple(videos),

@@ -49,3 +49,14 @@ port to FastAPI without touching the repository layer.
 `quick` / `wide` / `very_deep` cap pages, page size and comments per video.
 `job_report` returns an explicit `coverage_note` stating that counts are what
 was stored, not proof of complete coverage.
+
+## D8 — Discovery routing is bounded and provider-neutral
+
+`DiscoveryAdapterRouter` accepts up to eight named adapters and defaults to one
+retry per adapter (hard maximum five). It retries common transient network
+exceptions and explicit no-data failures; invalid provider responses fall
+through immediately. A zero-result response is trusted only when it reports at
+least one fetched page. Failures are retained as ordered per-adapter attempts,
+including reported pages; a successful fallback is marked `partial` in the job
+and its failed-provider pages are included in run coverage. The router is
+orchestration only: no live TikTok search provider is included or claimed.

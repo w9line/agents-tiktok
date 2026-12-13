@@ -6,8 +6,9 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 > TikTok video ID, `collect-video` reads the public comment-list and reply-list
 > endpoints, stores raw comment payloads and parent IDs, and records cursors,
 > page counts and errors. Access is unofficial and can change or be unavailable;
-> profiles are bounded and do not claim complete comment coverage. TikTok video
-> search/discovery is still unimplemented and is not claimed to work.
+> profiles are bounded and do not claim complete comment coverage. A bounded
+> discovery-adapter router is implemented, but no live TikTok search provider is
+> bundled or claimed to work.
 
 ## What exists today
 
@@ -20,8 +21,14 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Async-style jobs with bounded profiles (quick / wide / very_deep) | implemented + tested |
 | HTTP API: jobs, results, evidence drill-down | implemented + tested |
 | Bounded live comment/reply collection for a supplied video ID | implemented + live-smoke tested |
-| TikTok video search/discovery | **not implemented** |
+| Bounded failover/retries across injected discovery adapters | implemented + offline tested; no live provider bundled |
+| TikTok video search/discovery provider | **not implemented** |
 | MCP server, web UI, meaning graph, schedules | not implemented |
+
+`DiscoveryAdapterRouter` wraps application-supplied adapters and can be passed
+where a `SourceAdapter` is accepted (for example to `run_job` or the API's
+adapter factory). It records attempts and fallback status; no real discovery
+provider is bundled yet.
 
 ## Quick start
 
@@ -92,6 +99,7 @@ src/agents_tiktok/
   models.py      record dataclasses + content hashing
   repository.py  upserts, dedup, evidence, findings, ingest_batch
   sources.py     fixture adapter + bounded TikTok comment/reply adapter
+  discovery.py   bounded router for injected discovery adapters
   jobs.py        job execution and per-run reports
   api.py         stdlib HTTP API
   __main__.py    CLI

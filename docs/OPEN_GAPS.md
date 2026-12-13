@@ -2,10 +2,12 @@
 
 Ordered by what blocks the most value.
 
-1. **TikTok video search/discovery.** Not implemented or claimed working. The
-   live adapter accepts a known numeric video ID and collects only comments and
-   replies. A future search collector needs its own read-only spike, coverage
-   observations and bounded pagination tests.
+1. **TikTok video search/discovery provider.** A bounded, provider-neutral
+   failover/retry router is implemented, but no live TikTok search adapter is
+   bundled, verified or claimed to work. The existing live adapter accepts a
+   known numeric video ID and collects only comments and replies. A future
+   search provider still needs a read-only spike, coverage observations and
+   bounded pagination tests.
 2. **Live comment endpoint stability and coverage.** The current public
    comment-list and reply-list routes were verified with a small live smoke
    test. They are unofficial and may change, rate-limit or return incomplete
