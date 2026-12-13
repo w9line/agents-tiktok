@@ -12,6 +12,10 @@ Start the API in a separate terminal (the backend currently requires a local
 fixture because a live TikTok collector is not implemented):
 
 ```sh
+# one-time setup from the repository root
+uv venv .venv
+uv pip install -e '.[dev]' --python .venv/bin/python
+
 .venv/bin/python -m agents_tiktok --db data/ui-demo.sqlite3 init
 .venv/bin/python -m agents_tiktok --db data/ui-demo.sqlite3 serve \
   --port 8080 --fixture tests/fixtures/tiktok_search.json
