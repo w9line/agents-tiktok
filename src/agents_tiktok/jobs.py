@@ -64,7 +64,8 @@ def run_job(
     }
     pages = 0
     committed_batches = 0
-    error: str | None = None
+    errors: list[str] = []
+    discovery_reports: list[dict[str, Any]] = []
 
     try:
         batches: list[CollectionBatch] = adapter.search(query, profile)
@@ -73,27 +74,35 @@ def run_job(
         return JobOutcome(run_id, "failed", IngestStats(), 0, f"{type(exc).__name__}: {exc}")
 
     for batch in batches:
+        errors.extend(batch.errors)
+        discovery_report = batch.meta.get("discovery")
+        if isinstance(discovery_report, dict):
+            discovery_reports.append(discovery_report)
         try:
             stats = repo.ingest_batch(run_id, batch)
         except Exception as exc:  # noqa: BLE001
-            error = f"{type(exc).__name__}: {exc}"
+            errors.append(f"{type(exc).__name__}: {exc}")
             break
         for key, value in stats.as_dict().items():
             totals[key] += value
         pages += batch.pages_fetched
         committed_batches += 1
 
+    error = "; ".join(errors) or None
     if error is not None:
-        status = "partial" if committed_batches else "failed"
+        status = "partial" if pages > 0 else "failed"
     else:
         status = "succeeded"
 
+    run_meta: dict[str, Any] = {"batches": committed_batches, "profile": profile}
+    if discovery_reports:
+        run_meta["discovery_reports"] = discovery_reports
     repo.finish_run(
         run_id,
         status,
         pages_fetched=pages,
         error=error,
-        meta={"batches": committed_batches, "profile": profile},
+        meta=run_meta,
     )
     return JobOutcome(run_id, status, IngestStats(**totals), pages, error)
 
@@ -105,9 +114,7 @@ def job_report(conn: sqlite3.Connection, run_id: int) -> dict[str, Any] | None:
     if run is None:
         return None
     counts = repo.counts()
-    evidence = conn.execute(
-        "SELECT COUNT(*) FROM evidence WHERE run_id = ?", (run_id,)
-    ).fetchone()[0]
+    evidence = conn.execute("SELECT COUNT(*) FROM evidence WHERE run_id = ?", (run_id,)).fetchone()[0]
     return {
         "run": run,
         "evidence_for_run": int(evidence),

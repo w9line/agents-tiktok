@@ -1,12 +1,10 @@
-"""Source adapters.
+"""Source adapters for normalized collection batches.
 
-An adapter turns a query into :class:`CollectionBatch` objects. It never talks
-to the network on its own: it is handed a ``transport`` callable, so tests and
-offline runs can supply fixtures while a future live collector supplies a real
-HTTP client.
-
-Nothing in this module claims working TikTok access. ``FixtureTransport`` is
-explicitly local and is the only transport shipped.
+An adapter turns a query into :class:`CollectionBatch` objects. Native
+TikTok-shaped payload adapters receive a ``transport`` callable so tests and
+offline runs can supply fixtures while a future native collector supplies a
+real HTTP client. This module has no network transport; search-index video
+URL discovery lives separately in :mod:`agents_tiktok.discovery`.
 """
 
 from __future__ import annotations

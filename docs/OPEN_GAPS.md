@@ -2,12 +2,13 @@
 
 Ordered by what blocks the most value.
 
-1. **Live collection spike (blocking everything downstream).** External network
-   access was unavailable. No request has been made to TikTok from this
-   project. Required before any coverage statement: several queries, pages and
-   cursors actually observed, timing, error rates, fields that came back
-   empty, and whether an empty body was an HTTP-success shell (per the project
-   skill, that is "no results", not proof of a signature requirement).
+1. **Native TikTok search/comment collection (blocking downstream live work).**
+   No native TikTok request has been made from this project. A separate bounded
+   search-index fallback now exists; its three-query VPN smoke returned zero
+   validated video URLs (Bing HTTP 200/no matching TikTok video links; DDG HTTP
+   202 challenge on all three). See `INDEX_DISCOVERY_SMOKE.md`. Index discovery
+   is not native TikTok search, and its empty/partial outcomes do not establish
+   anything about TikTok's own search coverage.
 2. **Collector behind `Transport`.** The payload shape in `sources.py`
    (`{"videos": [{..., "comments": [...]}]}`) is this project's own
    normalised shape, *not* a documented TikTok response.

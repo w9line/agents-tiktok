@@ -49,3 +49,15 @@ port to FastAPI without touching the repository layer.
 `quick` / `wide` / `very_deep` cap pages, page size and comments per video.
 `job_report` returns an explicit `coverage_note` stating that counts are what
 was stored, not proof of complete coverage.
+
+## D8 — Search-index discovery is a distinct, bounded fallback
+
+`IndexDiscoveryAdapter` queries configurable public search-index backends (Bing
+and DuckDuckGo by default), at most one SERP per backend and no more than 20
+canonical TikTok video URLs per query. It validates `@user/video/<id>` URLs,
+unpacks known search-result redirect links without following TikTok redirects,
+and deduplicates canonical URLs while retaining index provenance. A blocked or
+unrecognized response is `unavailable`, never `empty`; multiple indexes with
+partial availability produce `partial`. Search-index discovery is not native
+TikTok search, video-page verification, or evidence of complete/current
+coverage.
