@@ -1,12 +1,8 @@
 """Source adapters.
 
-An adapter turns a query into :class:`CollectionBatch` objects. It never talks
-to the network on its own: it is handed a ``transport`` callable, so tests and
-offline runs can supply fixtures while a future live collector supplies a real
-HTTP client.
-
-Nothing in this module claims working TikTok access. ``FixtureTransport`` is
-explicitly local and is the only transport shipped.
+An adapter turns a query into :class:`CollectionBatch` objects. The fixture
+adapter below accepts an injected transport for deterministic offline tests;
+``browser.TikTokBrowserAdapter`` is the optional live implementation.
 """
 
 from __future__ import annotations

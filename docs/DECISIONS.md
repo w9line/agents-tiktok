@@ -2,13 +2,14 @@
 
 Recorded so later work does not re-litigate them silently.
 
-## D1 — No live access is claimed
+## D1 — Live collection is explicit, bounded and attributable
 
-The project started while external GitHub and TikTok access were unavailable.
-Rather than invent observed behaviour, the collector boundary is a `Transport`
-callable. `FixtureTransport` (local JSON) is the only implementation. Any
-future live collector plugs in there and must record real pages, cursors,
-errors and unavailable fields before any coverage claim is made.
+The initial repository shipped only `FixtureTransport`; that remains the
+offline deterministic transport. A separately implemented, opt-in
+`TikTokBrowserAdapter` uses Tokscrape `0.5.1` for public browser-signed search
+and top-level comments. Its dependency is optional. Every run records actual
+page cursors, counts, limits and errors; neither successful bounded samples nor
+search-engine/API results imply complete coverage.
 
 ## D2 — Evidence is a generic table, not columns on rows
 

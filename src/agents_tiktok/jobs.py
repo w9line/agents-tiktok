@@ -64,6 +64,8 @@ def run_job(
     }
     pages = 0
     committed_batches = 0
+    collection_errors: list[str] = []
+    batch_meta: list[dict[str, Any]] = []
     error: str | None = None
 
     try:
@@ -82,9 +84,26 @@ def run_job(
             totals[key] += value
         pages += batch.pages_fetched
         committed_batches += 1
+        collection_errors.extend(batch.errors)
+        if batch.meta:
+            batch_meta.append(batch.meta)
 
+    has_collected_records = any(
+        totals[key] > 0
+        for key in (
+            "videos_inserted",
+            "videos_updated",
+            "videos_unchanged",
+            "comments_inserted",
+            "comments_updated",
+            "comments_unchanged",
+        )
+    )
     if error is not None:
         status = "partial" if committed_batches else "failed"
+    elif collection_errors:
+        status = "partial" if has_collected_records else "failed"
+        error = "; ".join(collection_errors)
     else:
         status = "succeeded"
 
@@ -93,7 +112,12 @@ def run_job(
         status,
         pages_fetched=pages,
         error=error,
-        meta={"batches": committed_batches, "profile": profile},
+        meta={
+            "batches": committed_batches,
+            "profile": profile,
+            "collection_errors": collection_errors,
+            "collection_batches": batch_meta,
+        },
     )
     return JobOutcome(run_id, status, IngestStats(**totals), pages, error)
 

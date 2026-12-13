@@ -1,13 +1,11 @@
 """agents_tiktok — provenance-first research corpus for agent-accessible TikTok search.
 
 Design constraints (see docs/DECISIONS.md):
-  * No live TikTok access is claimed anywhere in this package. Collectors are
-    adapters that must be supplied with a transport; the only bundled transport
-    is a local fixture one used by tests.
-  * Every stored observation keeps its raw payload and a source URL, so any
-    derived claim can be traced back to evidence.
-  * Writes are transactional: a collection run either commits entirely or not
-    at all, and duplicates are resolved by deterministic content keys.
+  * Fixture-backed collection stays offline and deterministic; an optional
+    Tokscrape browser adapter performs explicitly bounded public reads.
+  * Every stored observation keeps a source URL and raw payload, so findings
+    can be traced back to evidence.
+  * Writes are transactional, and partial collection errors remain visible.
 """
 
 __version__ = "0.1.0"

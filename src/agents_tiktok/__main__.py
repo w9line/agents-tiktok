@@ -25,6 +25,45 @@ def _open(path: str):
     return conn
 
 
+def _adapter(args):
+    if args.live:
+        from .browser import TikTokBrowserAdapter
+
+        return TikTokBrowserAdapter(
+            proxy=args.proxy,
+            chromium_path=args.chromium,
+            profile_dir=args.profile_dir,
+            max_videos=args.videos,
+            max_comments_per_video=args.comments,
+        )
+    if args.fixture:
+        return TikTokAdapter(FixtureTransport(args.fixture))
+    return None
+
+
+def _source_arguments(parser: argparse.ArgumentParser) -> None:
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--fixture", help="path to a local JSON fixture payload")
+    source.add_argument("--live", action="store_true", help="search public TikTok using headless Chromium")
+    parser.add_argument("--proxy", default=os.environ.get("TIKTOK_PROXY"), help="optional browser proxy URL")
+    parser.add_argument(
+        "--chromium",
+        default=os.environ.get("TIKTOK_CHROMIUM_PATH"),
+        help="Chromium executable path",
+    )
+    parser.add_argument(
+        "--profile-dir",
+        default=os.environ.get("TIKTOK_PROFILE_DIR"),
+        help="anonymous persistent browser profile; default ~/.cache/agents-tiktok/browser-profile",
+    )
+    parser.add_argument(
+        "--videos",
+        type=int,
+        help="optional per-query video cap (cannot exceed profile limit)",
+    )
+    parser.add_argument("--comments", type=int, help="optional per-video comment cap (0 disables comments)")
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     conn = _open(args.db)
     print(json.dumps({"db": args.db, "counts": Repository(conn).counts()}, indent=2))
@@ -32,17 +71,17 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    if not args.fixture:
+    adapter = _adapter(args)
+    if adapter is None:
         print(
-            "error: no live collector is implemented; pass --fixture to replay a local payload.\n"
-            "       This project does not claim working TikTok access.",
+            "error: choose --live or --fixture for a collection source.\n"
+            '       Live collection requires the optional dependencies: pip install ".[live]".',
             file=sys.stderr,
         )
         return 2
     conn = _open(args.db)
-    adapter = TikTokAdapter(FixtureTransport(args.fixture))
     outcome = run_job(conn, adapter, query=args.query, profile=args.profile)
-    print(json.dumps(outcome.as_dict(), indent=2))
+    print(json.dumps(outcome.as_dict(), indent=2, ensure_ascii=False))
     return 0 if outcome.status in ("succeeded", "partial") else 1
 
 
@@ -57,13 +96,14 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    if not args.fixture:
-        print("error: --fixture is required; no live collector exists yet.", file=sys.stderr)
+    adapter = _adapter(args)
+    if adapter is None:
+        print("error: choose --live or --fixture for a collection source.", file=sys.stderr)
         return 2
     conn = _open(args.db)
-    adapter = TikTokAdapter(FixtureTransport(args.fixture))
     httpd = serve(conn, lambda: adapter, host=args.host, port=args.port, verbose=args.verbose)
-    print(f"serving on http://{args.host}:{args.port} (fixture-backed, not live TikTok)")
+    source = "live TikTok" if args.live else "local fixture"
+    print(f"serving on http://{args.host}:{args.port} ({source}-backed)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -81,10 +121,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("init", help="create the database and schema")
     s.set_defaults(func=cmd_init)
 
-    s = sub.add_parser("run", help="execute a collection job from a local fixture")
+    s = sub.add_parser("run", help="execute a bounded live or fixture-backed collection job")
     s.add_argument("query")
     s.add_argument("--profile", default="quick", choices=["quick", "wide", "very_deep"])
-    s.add_argument("--fixture", help="path to a JSON fixture payload")
+    _source_arguments(s)
     s.set_defaults(func=cmd_run)
 
     s = sub.add_parser("status", help="show one job's status and coverage")
@@ -94,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("serve", help="run the HTTP API")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8080)
-    s.add_argument("--fixture", help="path to a JSON fixture payload")
+    _source_arguments(s)
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(func=cmd_serve)
     return p

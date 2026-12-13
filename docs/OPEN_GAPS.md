@@ -2,15 +2,16 @@
 
 Ordered by what blocks the most value.
 
-1. **Live collection spike (blocking everything downstream).** External network
-   access was unavailable. No request has been made to TikTok from this
-   project. Required before any coverage statement: several queries, pages and
-   cursors actually observed, timing, error rates, fields that came back
-   empty, and whether an empty body was an HTTP-success shell (per the project
-   skill, that is "no results", not proof of a signature requirement).
-2. **Collector behind `Transport`.** The payload shape in `sources.py`
-   (`{"videos": [{..., "comments": [...]}]}`) is this project's own
-   normalised shape, *not* a documented TikTok response.
+1. **Live collector reliability and coverage.** The Tokscrape `0.5.1` browser
+   adapter is integrated and has been exercised against TikTok using public,
+   unauthenticated search and comment requests. Retrieval is intermittent:
+   empty API responses and connection closures have been observed. Keep these
+   as explicit errors, retain successful partial results, and record pages,
+   cursors, limits and timestamps. Do not promise complete search or comments.
+2. **Collector hardening.** Tokscrape supplies search and top-level comment
+   pagination; replies are not collected. Re-run bounded live smoke checks
+   across distinct queries and verify the actual returned IDs/URLs/comments
+   before making any coverage statement.
 3. **Research API eligibility.** TikTok Research API access is restricted to
    approved research use. Whether this service qualifies is unresolved; do not
    assume it.
