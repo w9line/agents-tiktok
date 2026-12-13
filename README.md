@@ -15,15 +15,14 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Area | State |
 | --- | --- |
 | SQLite schema with `collection_run`, `video`, `comment`, `evidence`, `finding` | implemented |
-| Transactional batch ingest (all-or-nothing per batch) | implemented + tested |
-| Deduplication on `(source, source_id)` / `(video_id, source_id)` | implemented + tested |
+| Transactional batch ingest and deduplication | implemented + tested |
 | Evidence rows with source URL, quote, locator, capture time | implemented + tested |
-| Async-style jobs with bounded profiles (quick / wide / very_deep) | implemented + tested |
-| HTTP API: jobs, results, evidence drill-down | implemented + tested |
-|| MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested (fixture-backed; synchronous runner) |
-|| Per-comment GigaChat and explicit Jev typed-decision adapters | implemented + fixture-tested; see [configuration](docs/MODEL_ADAPTERS.md) |
+| Bounded job profiles (quick / wide / very_deep) and HTTP API | implemented + tested |
+| MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested; fixture-backed and synchronous |
+| Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
+| Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
+| Docker image and isolated container checks | implemented; fixture-only; see [deployment](docs/DEPLOYMENT.md) |
 | Live TikTok collector | **not implemented** |
-| Web UI, meaning graph, schedules | not implemented |
 
 ## Quick start
 
@@ -94,5 +93,9 @@ src/agents_tiktok/
   model_adapters.py  per-comment GigaChat and explicit Jev typed adapters
   __main__.py    CLI
 tests/           offline pytest suite + fixture payload
-docs/            decisions, model adapter contract and open gaps
+docs/            decisions, model adapters, deployment and open gaps
 ```
+
+## Docker
+
+For the isolated Docker build, offline container tests, and host deployment instructions, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The default Compose host bind is loopback-only (`127.0.0.1:18080`); the image is fixture-backed and does not provide live TikTok collection.
