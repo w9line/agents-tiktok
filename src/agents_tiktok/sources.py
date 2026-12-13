@@ -1,8 +1,11 @@
-"""Source adapters and bounded TikTok comment collection.
+"""Source adapters for normalized collection batches and bounded comment collection.
 
-Search/video discovery remains a separate transport concern. TikTok's public
-comment-list endpoints are used here only for a supplied video ID; this module
-does not claim that TikTok search is working.
+An adapter turns a query into :class:`CollectionBatch` objects. TikTok's public
+comment-list endpoints are used here only for a supplied video ID (plus reply
+threads). Native TikTok-shaped payload adapters receive a ``transport``
+callable so tests and offline runs can supply fixtures while a future native
+collector supplies a real HTTP client. This module has no network transport;
+search-index video URL discovery lives separately in :mod:`agents_tiktok.discovery`.
 """
 
 from __future__ import annotations

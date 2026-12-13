@@ -2,13 +2,16 @@
 
 Provenance-first research corpus for **agent-accessible** TikTok search.
 
-> **Status: bounded public comment collection and provenance tools.** For a
-> supplied TikTok video ID, `collect-video` can fetch comments/replies through
+> **Status: bounded public comment collection plus bounded search-index discovery.** For
+> a supplied TikTok video ID, `collect-video` can fetch comments/replies through
 > unofficial public endpoints with bounded pages, stored raw payloads, parent
-> IDs and cursor/error traces. This does **not** implement video search or
-> guarantee complete coverage. Search/serve/MCP remain fixture-backed; model
-> adapters are separate and are not wired into `run_job` (see
-> [model configuration](docs/MODEL_ADAPTERS.md) and [open gaps](docs/OPEN_GAPS.md)).
+> IDs and cursor/error traces. The `discover` command queries public search
+> indexes and validates TikTok video URLs; it is not native TikTok search, does
+> not verify video pages, and cannot promise complete or fresh coverage. Live
+> index smoke results and errors are recorded in
+> [docs/INDEX_DISCOVERY_SMOKE.md](docs/INDEX_DISCOVERY_SMOKE.md). Search/serve/MCP
+> remain fixture-backed; model adapters are separate and not wired into `run_job`
+> (see [model configuration](docs/MODEL_ADAPTERS.md) and [open gaps](docs/OPEN_GAPS.md)).
 
 ## What exists today
 
@@ -19,7 +22,8 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Evidence rows with source URL, quote, locator, capture time | implemented + tested |
 | Bounded job profiles (quick / wide / very_deep) and HTTP API | implemented + tested |
 | Bounded live comment/reply collection for a supplied video ID | implemented; unofficial endpoints, incomplete coverage is possible |
-| TikTok video search/discovery | **not implemented** |
+| Search-index video discovery (Bing, DuckDuckGo) | implemented; bounded; failures/challenges reported explicitly |
+| Native TikTok video search | **not implemented** |
 | MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested; fixture-backed and synchronous |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
@@ -51,8 +55,14 @@ uv pip install -e '.[dev]' --python .venv/bin/python
 # inspect the stored run, including page cursors and errors (use run_id from output)
 .venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 status 2
 
+# discover indexed TikTok video URLs (not native TikTok search or completeness)
+.venv/bin/python -m agents_tiktok discover "delivery app" --backend bing --limit 10
+.venv/bin/python -m agents_tiktok discover "delivery app" \
+    --backend bing --backend duckduckgo --limit 10 --timeout 12
+
 # serve the fixture-backed API
-.venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 serve --port 8080 --fixture tests/fixtures/tiktok_search.json
+.venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 serve \
+    --port 8080 --fixture tests/fixtures/tiktok_search.json
 
 curl -s -X POST localhost:8080/jobs -d '{"query":"delivery app","profile":"wide"}'
 curl -s localhost:8080/jobs/1/results | jq .
@@ -80,9 +90,12 @@ still replay only a local fixture.
 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -m pytest -q
 ```
 
-Automated tests use local fixtures and fake comment-endpoint responses; they do
-not make live TikTok requests. Any live endpoint smoke is separate and is not
-part of this integration test run. API tests bind to `127.0.0.1:0`.
+Automated tests use local fixtures and fake comment-endpoint and index-backend
+responses; they do not make live TikTok requests. Discovery tests do not replace
+or pretend to be live searches. `discover` emits `ok`, `empty`, `partial`, or
+`unavailable` per report, includes HTTP status/reason/counts per index, and exits
+1 for total unavailability or 3 for partial results. The live smoke is tracked
+separately in `docs/INDEX_DISCOVERY_SMOKE.md`. API tests bind to `127.0.0.1:0`.
 
 ## Provenance model
 
@@ -105,6 +118,7 @@ src/agents_tiktok/
   models.py      record dataclasses + content hashing
   repository.py  upserts, dedup, evidence, findings, ingest_batch
   sources.py     fixture adapter + bounded TikTok comment/reply adapter
+  discovery.py   configurable public-index backends + explicit error/status reports
   jobs.py        job execution and per-run reports
   api.py         stdlib HTTP API
   mcp_server.py  MCP stdio tools over the same local job/corpus layers

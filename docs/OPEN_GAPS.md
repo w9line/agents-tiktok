@@ -2,10 +2,15 @@
 
 Ordered by what blocks the most value.
 
-1. **TikTok video search/discovery.** Not implemented or claimed working. The
-   live adapter accepts a known numeric video ID and collects only comments and
-   replies. A future search collector needs its own read-only spike, coverage
-   observations and bounded pagination tests.
+1. **Native TikTok search/discovery.** Not implemented or claimed working. Two
+   routes now exist and neither is native search: a bounded search-index
+   fallback (`IndexDiscoveryAdapter`; its three-query VPN smoke returned zero
+   validated video URLs — Bing HTTP 200/no matching TikTok video links, DDG HTTP
+   202 challenge on all three; see `INDEX_DISCOVERY_SMOKE.md`), and the live
+   comment adapter, which accepts a known numeric video ID and collects only
+   comments and replies. Index discovery is not native TikTok search and its
+   empty/partial outcomes establish nothing about TikTok's own search coverage;
+   a challenge/empty response is recorded, never reported as live success.
 2. **Live comment endpoint stability and coverage.** The source branch reports a
    small live smoke for the public comment-list and reply-list routes; it was
    not repeated during this integration. The routes are unofficial and may

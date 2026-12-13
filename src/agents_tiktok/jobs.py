@@ -64,9 +64,10 @@ def run_job(
     }
     pages = 0
     committed_batches = 0
-    error: str | None = None
+    errors: list[str] = []
     batch_errors: list[str] = []
     batch_meta: list[dict[str, Any]] = []
+    discovery_reports: list[dict[str, Any]] = []
 
     try:
         batches: list[CollectionBatch] = adapter.search(query, profile)
@@ -80,34 +81,41 @@ def run_job(
         pages += batch.pages_fetched
         batch_meta.append(batch.meta)
         batch_errors.extend(batch.errors)
+        discovery_report = batch.meta.get("discovery")
+        if isinstance(discovery_report, dict):
+            discovery_reports.append(discovery_report)
         try:
             stats = repo.ingest_batch(run_id, batch)
         except Exception as exc:  # noqa: BLE001
-            error = f"{type(exc).__name__}: {exc}"
+            errors.append(f"{type(exc).__name__}: {exc}")
             break
         for key, value in stats.as_dict().items():
             totals[key] += value
         committed_batches += 1
 
+    error = "; ".join(errors) or None
     if error is not None:
         status = "partial" if committed_batches else "failed"
     elif batch_errors:
-        status = "partial"
+        status = "partial" if pages > 0 else "failed"
         error = "; ".join(batch_errors[:20])
     else:
         status = "succeeded"
 
+    run_meta: dict[str, Any] = {
+        "batches": committed_batches,
+        "profile": profile,
+        "batch_meta": batch_meta,
+        "batch_errors": batch_errors,
+    }
+    if discovery_reports:
+        run_meta["discovery_reports"] = discovery_reports
     repo.finish_run(
         run_id,
         status,
         pages_fetched=pages,
         error=error,
-        meta={
-            "batches": committed_batches,
-            "profile": profile,
-            "batch_meta": batch_meta,
-            "batch_errors": batch_errors,
-        },
+        meta=run_meta,
     )
     return JobOutcome(run_id, status, IngestStats(**totals), pages, error)
 

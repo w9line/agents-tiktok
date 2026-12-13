@@ -12,6 +12,7 @@ import pytest
 from agents_tiktok.api import serve
 from agents_tiktok.db import connect, init_db
 from agents_tiktok.jobs import job_report, run_job
+from agents_tiktok.models import CollectionBatch
 from agents_tiktok.repository import Repository
 from agents_tiktok.sources import SEARCH_PROFILES, FixtureTransport, TikTokAdapter
 
@@ -75,6 +76,41 @@ def test_transport_failure_marks_run_failed(conn):
     assert outcome.status == "failed"
     assert "network unreachable" in (outcome.error or "")
     assert Repository(conn).get_run(outcome.run_id)["status"] == "failed"
+
+
+def test_index_backend_failures_are_reported_on_job_not_as_success(conn):
+    class IndexAdapter:
+        name = "tiktok_index"
+
+        def search(self, query, profile):
+            return [
+                CollectionBatch(
+                    errors=("duckduckgo: search_engine_challenge (HTTP 202)",),
+                    meta={"discovery": {"status": "unavailable", "backends": [{"backend": "duckduckgo"}]}},
+                )
+            ]
+
+    outcome = run_job(conn, IndexAdapter(), query="coffee")
+
+    assert outcome.status == "failed"
+    assert outcome.error == "duckduckgo: search_engine_challenge (HTTP 202)"
+    stored_run = Repository(conn).get_run(outcome.run_id)
+    assert stored_run["error"] == outcome.error
+    assert stored_run["meta"]["discovery_reports"][0]["status"] == "unavailable"
+
+
+def test_index_backend_partial_failure_marks_job_partial(conn):
+    class IndexAdapter:
+        name = "tiktok_index"
+
+        def search(self, query, profile):
+            return [CollectionBatch(pages_fetched=1, errors=("duckduckgo: timeout",))]
+
+    outcome = run_job(conn, IndexAdapter(), query="coffee")
+
+    assert outcome.status == "partial"
+    assert outcome.pages_fetched == 1
+    assert outcome.error == "duckduckgo: timeout"
 
 
 def test_partial_batch_failure_keeps_committed_pages(conn, fixture_path, monkeypatch):

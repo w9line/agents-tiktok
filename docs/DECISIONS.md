@@ -58,3 +58,16 @@ result layers. The bundled CLI requires a local fixture; `start_search` runs
 synchronously because there is no queue or live collector. Tool descriptions
 and responses must not imply live TikTok access, background execution or
 complete corpus coverage.
+
+## D9 — Search-index discovery is a distinct, bounded fallback
+
+`IndexDiscoveryAdapter` queries configurable public search-index backends (Bing
+and DuckDuckGo by default), at most one SERP per backend and no more than 20
+canonical TikTok video URLs per query. It validates `@user/video/<id>` URLs,
+unpacks known search-result redirect links without following TikTok redirects,
+and deduplicates canonical URLs while retaining index provenance. A blocked or
+unrecognized response is `unavailable`, never `empty`; multiple indexes with
+partial availability produce `partial`. Search-index discovery is not native
+TikTok search, video-page verification, or evidence of complete/current
+coverage, and a per-backend challenge (e.g. DuckDuckGo HTTP 202) is recorded as
+`unavailable` — it is never surfaced as a live success.

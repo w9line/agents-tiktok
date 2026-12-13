@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .api import serve
 from .db import connect, init_db
+from .discovery import BACKEND_FACTORIES, IndexDiscoveryAdapter
 from .jobs import job_report, run_job
 from .mcp_server import serve_stdio
 from .repository import Repository
@@ -68,6 +69,24 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"job {args.run_id} not found", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    try:
+        if args.backend:
+            adapter = IndexDiscoveryAdapter(args.backend, limit=args.limit, timeout=args.timeout)
+        else:
+            adapter = IndexDiscoveryAdapter(limit=args.limit, timeout=args.timeout)
+        report = adapter.discover(args.query)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report.as_dict(), indent=2, ensure_ascii=False))
+    if report.status == "unavailable":
+        return 1
+    if report.status == "partial":
+        return 3
     return 0
 
 
@@ -132,6 +151,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.set_defaults(func=cmd_collect_video)
 
+    s = sub.add_parser("discover", help="discover TikTok videos through public search indexes")
+    s.add_argument("query")
+    s.add_argument(
+        "--backend",
+        action="append",
+        choices=sorted(BACKEND_FACTORIES),
+        help="index backend; repeat to select multiple (default: all configured)",
+    )
+    s.add_argument("--limit", type=int, default=10, help="maximum canonical video URLs (1-20)")
+    s.add_argument("--timeout", type=float, default=12.0, help="per-index request timeout seconds (1-60)")
+    s.set_defaults(func=cmd_discover)
+
     s = sub.add_parser("status", help="show one job's status and coverage")
     s.add_argument("run_id", type=int)
     s.set_defaults(func=cmd_status)
@@ -151,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.db != ":memory:":
+    if args.db != ":memory:" and args.command != "discover":
         Path(args.db).parent.mkdir(parents=True, exist_ok=True)
     return int(args.func(args))
 
