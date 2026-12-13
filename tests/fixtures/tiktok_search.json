@@ -1,0 +1,53 @@
+{
+  "pages": [
+    {
+      "videos": [
+        {
+          "id": "7300000000000000001",
+          "url": "https://www.tiktok.com/@demo/video/7300000000000000001",
+          "author": "demo",
+          "description": "Testing a new delivery app",
+          "published_at": "2026-11-01T10:00:00Z",
+          "comments": [
+            {
+              "id": "c1",
+              "text": "Works fine in Kazan",
+              "author": "u1",
+              "like_count": 12,
+              "published_at": "2026-11-01T11:00:00Z"
+            },
+            {
+              "id": "c2",
+              "text": "Слышал, что в Питере не работает",
+              "author": "u2",
+              "parent_id": "c1",
+              "like_count": 3
+            }
+          ]
+        },
+        {
+          "id": "7300000000000000002",
+          "author": "demo2",
+          "description": "Second clip",
+          "comments": [
+            {
+              "id": "c3",
+              "text": "Any promo codes?",
+              "author": "u3"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "videos": [
+        {
+          "id": "7300000000000000003",
+          "author": "demo3",
+          "description": "Third clip",
+          "comments": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+services:
+  agents-tiktok:
+    build: .
+    image: agents-tiktok:0.1.0
+    ports:
+      - "8080:8080"
+    volumes:
+      - corpus:/data
+    environment:
+      AGENTS_TIKTOK_DB: /data/corpus.sqlite3
+    restart: unless-stopped
+
+volumes:
+  corpus:
