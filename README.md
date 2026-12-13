@@ -19,8 +19,9 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Evidence rows with source URL, quote, locator, capture time | implemented + tested |
 | Async-style jobs with bounded profiles (quick / wide / very_deep) | implemented + tested |
 | HTTP API: jobs, results, evidence drill-down | implemented + tested |
+| MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested (fixture-backed) |
 | Live TikTok collector | **not implemented** |
-| MCP server, web UI, meaning graph, schedules | not implemented |
+| Web UI, meaning graph, schedules | not implemented |
 
 ## Quick start
 
@@ -44,7 +45,17 @@ uv pip install -e '.[dev]' --python .venv/bin/python
 
 curl -s -X POST localhost:8080/jobs -d '{"query":"delivery app","profile":"wide"}'
 curl -s localhost:8080/jobs/1/results | jq .
+
+# launch the MCP stdio server from a local fixture (for an MCP client)
+.venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 \
+    mcp --fixture tests/fixtures/tiktok_search.json
 ```
+
+The MCP server implements JSON-RPC 2.0 over newline-delimited stdio and exposes
+`start_search`, `get_job_status`, `get_job_results`, `get_corpus`, and
+`get_evidence`. `start_search` calls the existing job runner synchronously; it
+does not enqueue background work. The CLI requires a local fixture and does
+not access live TikTok. Results report stored coverage only.
 
 ## Tests
 
@@ -77,6 +88,7 @@ src/agents_tiktok/
   sources.py     adapter protocol, bounded profiles, fixture transport
   jobs.py        job execution and per-run reports
   api.py         stdlib HTTP API
+  mcp_server.py  MCP stdio tools over the same local job/corpus layers
   __main__.py    CLI
 tests/           offline pytest suite + fixture payload
 docs/            decisions and open gaps

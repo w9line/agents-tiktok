@@ -22,7 +22,11 @@ Ordered by what blocks the most value.
 5. **Jev vs GigaChat experiment.** Not run. Needs the real LiteLLM alias and
    the typed Jev endpoint discovered first; `/chat/completions` must not be
    assumed.
-6. **MCP server.** Agents currently reach results over HTTP only.
+6. **MCP background jobs / live collector.** The stdio MCP server now exposes
+   synchronous fixture-backed search, job status/results, corpus and evidence
+   tools. `start_search` blocks while the current adapter runs; it does not
+   enqueue a worker. There is still no live TikTok collector or asynchronous
+   job queue.
 7. **Web UI + meaning graph** with node→evidence drill-down.
 8. **Schedules / daily reports.** `collection_run` already records timing and
    status, so scheduling can be added without schema change.

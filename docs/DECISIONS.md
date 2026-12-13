@@ -49,3 +49,12 @@ port to FastAPI without touching the repository layer.
 `quick` / `wide` / `very_deep` cap pages, page size and comments per video.
 `job_report` returns an explicit `coverage_note` stating that counts are what
 was stored, not proof of complete coverage.
+
+## D8 — MCP is stdio and reflects the adapter's actual capabilities
+
+The MCP server implements JSON-RPC 2.0 over newline-delimited stdio without
+adding a runtime dependency. Its tools call the existing job, repository and
+result layers. The bundled CLI requires a local fixture; `start_search` runs
+synchronously because there is no queue or live collector. Tool descriptions
+and responses must not imply live TikTok access, background execution or
+complete corpus coverage.

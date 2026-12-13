@@ -11,6 +11,7 @@ from pathlib import Path
 from .api import serve
 from .db import connect, init_db
 from .jobs import job_report, run_job
+from .mcp_server import serve_stdio
 from .repository import Repository
 from .sources import FixtureTransport, TikTokAdapter
 
@@ -73,6 +74,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    if not args.fixture:
+        print("error: --fixture is required; no live TikTok collector exists.", file=sys.stderr)
+        return 2
+    conn = _open(args.db)
+    adapter = TikTokAdapter(FixtureTransport(args.fixture))
+    try:
+        serve_stdio(conn, lambda: adapter)
+    finally:
+        conn.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agents-tiktok", description="Provenance-first TikTok research corpus")
     p.add_argument("--db", default=_default_db(), help="SQLite path (default: %(default)s)")
@@ -97,6 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fixture", help="path to a JSON fixture payload")
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(func=cmd_serve)
+
+    s = sub.add_parser("mcp", help="run the MCP stdio server (fixture-backed)")
+    s.add_argument("--fixture", help="path to a local JSON fixture payload (required; no live collector)")
+    s.set_defaults(func=cmd_mcp)
     return p
 
 
