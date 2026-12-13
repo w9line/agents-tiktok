@@ -1,8 +1,9 @@
 # agents-tiktok container image.
 #
-# Fixture-backed only: the bundled FixtureTransport replays a local JSON
-# payload and never talks to TikTok (see docs/OPEN_GAPS.md). Replace the
-# CMD / add a live collector before relying on this image for real results.
+# The default CMD and Compose service are fixture-backed and do not search TikTok.
+# The CLI also offers bounded, best-effort comment/reply collection for a known
+# video ID only; it uses unofficial endpoints and does not promise completeness.
+# See docs/OPEN_GAPS.md before treating any collector output as representative.
 #
 # Runtime stays on the standard library only (http.server + sqlite3), so the
 # resulting image is small and has zero third-party runtime dependencies.

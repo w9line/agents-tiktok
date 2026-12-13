@@ -13,7 +13,7 @@ from .db import connect, init_db
 from .jobs import job_report, run_job
 from .mcp_server import serve_stdio
 from .repository import Repository
-from .sources import FixtureTransport, TikTokAdapter
+from .sources import FixtureTransport, TikTokAdapter, TikTokCommentClient, TikTokCommentsAdapter
 
 
 def _default_db() -> str:
@@ -44,6 +44,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     adapter = TikTokAdapter(FixtureTransport(args.fixture))
     outcome = run_job(conn, adapter, query=args.query, profile=args.profile)
     print(json.dumps(outcome.as_dict(), indent=2))
+    return 0 if outcome.status in ("succeeded", "partial") else 1
+
+
+def cmd_collect_video(args: argparse.Namespace) -> int:
+    conn = _open(args.db)
+    client = TikTokCommentClient(proxy_url=args.proxy or None)
+    adapter = TikTokCommentsAdapter(
+        client,
+        max_comment_pages=args.max_comment_pages,
+        max_reply_threads=args.max_reply_threads,
+        max_reply_pages_per_thread=args.max_reply_pages_per_thread,
+    )
+    outcome = run_job(conn, adapter, query=args.video_id, profile=args.profile)
+    print(json.dumps(outcome.as_dict(), indent=2, ensure_ascii=False))
     return 0 if outcome.status in ("succeeded", "partial") else 1
 
 
@@ -100,6 +114,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--profile", default="quick", choices=["quick", "wide", "very_deep"])
     s.add_argument("--fixture", help="path to a JSON fixture payload")
     s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("collect-video", help="collect bounded TikTok comments and replies for a video ID")
+    s.add_argument("video_id", help="numeric TikTok aweme/video ID (search is not performed)")
+    s.add_argument("--profile", default="quick", choices=["quick", "wide", "very_deep"])
+    s.add_argument(
+        "--max-comment-pages", type=int, help="optional cap at or below the selected profile limit"
+    )
+    s.add_argument(
+        "--max-reply-threads", type=int, help="optional cap at or below the selected profile limit"
+    )
+    s.add_argument(
+        "--max-reply-pages-per-thread", type=int, help="optional cap at or below the selected profile limit"
+    )
+    s.add_argument(
+        "--proxy", default=os.environ.get("TIKTOK_PROXY_URL"), help="HTTP(S) proxy (or TIKTOK_PROXY_URL)"
+    )
+    s.set_defaults(func=cmd_collect_video)
 
     s = sub.add_parser("status", help="show one job's status and coverage")
     s.add_argument("run_id", type=int)

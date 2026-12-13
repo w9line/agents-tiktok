@@ -2,15 +2,16 @@
 
 Ordered by what blocks the most value.
 
-1. **Live collection spike (blocking everything downstream).** External network
-   access was unavailable. No request has been made to TikTok from this
-   project. Required before any coverage statement: several queries, pages and
-   cursors actually observed, timing, error rates, fields that came back
-   empty, and whether an empty body was an HTTP-success shell (per the project
-   skill, that is "no results", not proof of a signature requirement).
-2. **Collector behind `Transport`.** The payload shape in `sources.py`
-   (`{"videos": [{..., "comments": [...]}]}`) is this project's own
-   normalised shape, *not* a documented TikTok response.
+1. **TikTok video search/discovery.** Not implemented or claimed working. The
+   live adapter accepts a known numeric video ID and collects only comments and
+   replies. A future search collector needs its own read-only spike, coverage
+   observations and bounded pagination tests.
+2. **Live comment endpoint stability and coverage.** The source branch reports a
+   small live smoke for the public comment-list and reply-list routes; it was
+   not repeated during this integration. The routes are unofficial and may
+   change, rate-limit or return incomplete results; profiles cap pages, comment
+   counts, reply threads and requests. Persisted cursors/errors describe
+   observed coverage, not all TikTok comments.
 3. **Research API eligibility.** TikTok Research API access is restricted to
    approved research use. Whether this service qualifies is unresolved; do not
    assume it.
@@ -27,8 +28,9 @@ Ordered by what blocks the most value.
 6. **Async MCP / job execution.** MCP exposes synchronous fixture-backed
    search, status/results, corpus and evidence tools. `start_search` blocks
    while the current adapter runs; neither MCP nor the HTTP job API has a
-   background worker, queue, cancellation or progress streaming. There is still
-   no live TikTok collector.
+   background worker, queue, cancellation or progress streaming. Live comment
+   collection is available only through the separate bounded CLI for a known
+   video ID; video search/discovery remains unimplemented.
 7. **UI evidence and browser verification.** The UI and explicit evidence
    graph are implemented. The graph only presents stored API relationships
    (run/result membership, parent comments, returned citations), and is capped

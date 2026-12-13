@@ -1,9 +1,10 @@
 # agents-tiktok container deployment
 
-Fixture-backed build only. There is **no live TikTok collector** in this
-repository (see `docs/OPEN_GAPS.md`); the container replays a bundled local
-payload and never makes outbound calls. Do not treat it as a production
-service for real results yet.
+The default runtime/Compose command serves the local fixture and does not perform
+TikTok video search. A separate `collect-video` CLI command can make bounded,
+best-effort requests to unofficial public comment/reply endpoints for a known
+video ID; it does not discover videos or guarantee complete comment coverage.
+The Docker default service is not a production live-search deployment.
 
 ## Host
 

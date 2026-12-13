@@ -108,9 +108,7 @@ class Repository:
         return _run_to_dict(row) if row else None
 
     def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT * FROM collection_run ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        rows = self.conn.execute("SELECT * FROM collection_run ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [_run_to_dict(r) for r in rows]
 
     # --------------------------------------------------------------- upserts
@@ -255,29 +253,35 @@ class Repository:
         video = item.video
         res = self.upsert_video(video)
         counters[f"videos_{res.action}"] += 1
-        if self.add_evidence(
-            run_id=run_id,
-            object_type="video",
-            object_id=res.object_id,
-            source=video.source,
-            source_url=video.url,
-            quote=video.description,
-            locator=f"video:{video.source_id}",
-        ) is not None:
+        if (
+            self.add_evidence(
+                run_id=run_id,
+                object_type="video",
+                object_id=res.object_id,
+                source=video.source,
+                source_url=video.url,
+                quote=video.description,
+                locator=f"video:{video.source_id}",
+            )
+            is not None
+        ):
             counters["evidence_created"] += 1
 
         for comment in item.comments:
             cres = self.upsert_comment(res.object_id, comment)
             counters[f"comments_{cres.action}"] += 1
-            if self.add_evidence(
-                run_id=run_id,
-                object_type="comment",
-                object_id=cres.object_id,
-                source=video.source,
-                source_url=video.url,
-                quote=comment.text,
-                locator=f"comment:{comment.source_id}",
-            ) is not None:
+            if (
+                self.add_evidence(
+                    run_id=run_id,
+                    object_type="comment",
+                    object_id=cres.object_id,
+                    source=video.source,
+                    source_url=video.url,
+                    quote=comment.text,
+                    locator=f"comment:{comment.source_id}",
+                )
+                is not None
+            ):
                 counters["evidence_created"] += 1
 
     # -------------------------------------------------------------- findings
@@ -316,9 +320,7 @@ class Repository:
 
     def list_findings(self, topic: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         if topic is None:
-            rows = self.conn.execute(
-                "SELECT * FROM finding ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
+            rows = self.conn.execute("SELECT * FROM finding ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT * FROM finding WHERE topic = ? ORDER BY id DESC LIMIT ?", (topic, limit)

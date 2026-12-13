@@ -65,6 +65,8 @@ def run_job(
     pages = 0
     committed_batches = 0
     error: str | None = None
+    batch_errors: list[str] = []
+    batch_meta: list[dict[str, Any]] = []
 
     try:
         batches: list[CollectionBatch] = adapter.search(query, profile)
@@ -73,6 +75,11 @@ def run_job(
         return JobOutcome(run_id, "failed", IngestStats(), 0, f"{type(exc).__name__}: {exc}")
 
     for batch in batches:
+        # Record observed source coverage before persistence. A database failure
+        # must not erase the pages/cursors that were already fetched.
+        pages += batch.pages_fetched
+        batch_meta.append(batch.meta)
+        batch_errors.extend(batch.errors)
         try:
             stats = repo.ingest_batch(run_id, batch)
         except Exception as exc:  # noqa: BLE001
@@ -80,11 +87,13 @@ def run_job(
             break
         for key, value in stats.as_dict().items():
             totals[key] += value
-        pages += batch.pages_fetched
         committed_batches += 1
 
     if error is not None:
         status = "partial" if committed_batches else "failed"
+    elif batch_errors:
+        status = "partial"
+        error = "; ".join(batch_errors[:20])
     else:
         status = "succeeded"
 
@@ -93,7 +102,12 @@ def run_job(
         status,
         pages_fetched=pages,
         error=error,
-        meta={"batches": committed_batches, "profile": profile},
+        meta={
+            "batches": committed_batches,
+            "profile": profile,
+            "batch_meta": batch_meta,
+            "batch_errors": batch_errors,
+        },
     )
     return JobOutcome(run_id, status, IngestStats(**totals), pages, error)
 
@@ -105,9 +119,7 @@ def job_report(conn: sqlite3.Connection, run_id: int) -> dict[str, Any] | None:
     if run is None:
         return None
     counts = repo.counts()
-    evidence = conn.execute(
-        "SELECT COUNT(*) FROM evidence WHERE run_id = ?", (run_id,)
-    ).fetchone()[0]
+    evidence = conn.execute("SELECT COUNT(*) FROM evidence WHERE run_id = ?", (run_id,)).fetchone()[0]
     return {
         "run": run,
         "evidence_for_run": int(evidence),

@@ -1,7 +1,7 @@
 [project]
 name = "agents-tiktok"
 version = "0.1.0"
-description = "Provenance-first research corpus for agent-accessible TikTok search (no live access claimed)"
+description = "Provenance-first TikTok comment collection and research corpus (search discovery not implemented)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
