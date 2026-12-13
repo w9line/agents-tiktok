@@ -41,6 +41,7 @@ FROM common AS test
 USER root
 RUN pip install --no-cache-dir 'pytest>=8.0'
 COPY tests ./tests
+COPY ui ./ui
 RUN chmod -R a+rX /app
 USER 10001:10001
 CMD ["python", "-m", "pytest", "-q"]
