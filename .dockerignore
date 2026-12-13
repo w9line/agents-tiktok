@@ -1,0 +1,18 @@
+# Exclude local state, credentials, VCS metadata and caches from the image build.
+.git
+.venv
+.env
+.env.*
+!.env.example
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+data
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.scratch

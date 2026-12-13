@@ -79,5 +79,9 @@ src/agents_tiktok/
   api.py         stdlib HTTP API
   __main__.py    CLI
 tests/           offline pytest suite + fixture payload
-docs/            decisions and open gaps
+docs/            decisions, open gaps, and deployment
 ```
+
+## Docker
+
+For the isolated Docker build, offline container tests, and host deployment instructions, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The default Compose host bind is loopback-only (`127.0.0.1:18080`); the image is fixture-backed and does not provide live TikTok collection.

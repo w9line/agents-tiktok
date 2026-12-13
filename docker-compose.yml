@@ -1,9 +1,19 @@
+# Compose for the agents-tiktok HTTP API.
+#
+# The service is published on host loopback and port 18080 by default, so it
+# is NOT exposed on the public interface and does not collide with 8080.
+# To intentionally expose it on the LAN, set AGENTS_TIKTOK_BIND=0.0.0.0.
+#
+# No secrets live in this file or anywhere in the repo.
+
 services:
   agents-tiktok:
-    build: .
     image: agents-tiktok:0.1.0
+    build:
+      context: .
+      dockerfile: Dockerfile
     ports:
-      - "8080:8080"
+      - "${AGENTS_TIKTOK_BIND:-127.0.0.1}:${AGENTS_TIKTOK_PORT:-18080}:8080"
     volumes:
       - corpus:/data
     environment:
