@@ -76,8 +76,7 @@ def run_job(
         return JobOutcome(run_id, "failed", IngestStats(), 0, f"{type(exc).__name__}: {exc}")
 
     for batch in batches:
-        # Record observed source coverage before persistence. A database failure
-        # must not erase the pages/cursors that were already fetched.
+        # Preserve observed source coverage even when persistence fails.
         pages += batch.pages_fetched
         batch_meta.append(batch.meta)
         batch_errors.extend(batch.errors)
@@ -97,6 +96,8 @@ def run_job(
     if error is not None:
         status = "partial" if committed_batches else "failed"
     elif batch_errors:
+        # A browser/index batch with observed pages and errors is partial, never
+        # successful. Empty/challenged responses with no observed pages fail.
         status = "partial" if pages > 0 else "failed"
         error = "; ".join(batch_errors[:20])
     else:
@@ -107,6 +108,9 @@ def run_job(
         "profile": profile,
         "batch_meta": batch_meta,
         "batch_errors": batch_errors,
+        # Browser collector names retained for consumers of the live adapter.
+        "collection_errors": batch_errors,
+        "collection_batches": batch_meta,
     }
     if discovery_reports:
         run_meta["discovery_reports"] = discovery_reports

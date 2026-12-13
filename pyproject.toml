@@ -1,7 +1,7 @@
 [project]
 name = "agents-tiktok"
 version = "0.1.0"
-description = "Provenance-first TikTok research corpus with bounded search-index discovery and comment collection; no native TikTok access claimed"
+description = "Provenance-first TikTok research corpus with bounded search-index and live browser discovery plus comment collection; no completeness claim"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -9,6 +9,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.5"]
+live = ["tokscrape[playwright]==0.5.1"]
 
 [project.scripts]
 agents-tiktok = "agents_tiktok.__main__:main"

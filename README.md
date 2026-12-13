@@ -2,16 +2,15 @@
 
 Provenance-first research corpus for **agent-accessible** TikTok search.
 
-> **Status: bounded public comment collection plus bounded search-index discovery.** For
-> a supplied TikTok video ID, `collect-video` can fetch comments/replies through
-> unofficial public endpoints with bounded pages, stored raw payloads, parent
-> IDs and cursor/error traces. The `discover` command queries public search
-> indexes and validates TikTok video URLs; it is not native TikTok search, does
-> not verify video pages, and cannot promise complete or fresh coverage. Live
-> index smoke results and errors are recorded in
-> [docs/INDEX_DISCOVERY_SMOKE.md](docs/INDEX_DISCOVERY_SMOKE.md). Search/serve/MCP
-> remain fixture-backed; model adapters are separate and not wired into `run_job`
-> (see [model configuration](docs/MODEL_ADAPTERS.md) and [open gaps](docs/OPEN_GAPS.md)).
+> **Status: bounded public comment collection, search-index discovery, and an optional live browser collector.**
+> A supplied TikTok video ID can use `collect-video` for bounded comment/reply
+> collection; `discover` queries public search indexes but is not native TikTok
+> search. The opt-in Tokscrape browser adapter performs public live search and
+> top-level comment reads, but requests may fail intermittently. Empty/challenged
+> responses and connection failures are recorded as errors, never successful
+> zero-result searches. All sources are bounded samples, not complete coverage.
+> Search-index results are not page-verified. See [model configuration](docs/MODEL_ADAPTERS.md),
+> [index smoke](docs/INDEX_DISCOVERY_SMOKE.md), and [open gaps](docs/OPEN_GAPS.md).
 
 ## What exists today
 
@@ -22,8 +21,9 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Evidence rows with source URL, quote, locator, capture time | implemented + tested |
 | Bounded job profiles (quick / wide / very_deep) and HTTP API | implemented + tested |
 | Bounded live comment/reply collection for a supplied video ID | implemented; unofficial endpoints, incomplete coverage is possible |
-| Search-index video discovery (Bing, DuckDuckGo) | implemented; bounded; failures/challenges reported explicitly |
-| Native TikTok video search | **not implemented** |
+| Search-index video discovery (Bing, DuckDuckGo) | implemented; bounded; challenges/errors are unavailable, never success |
+| Optional Tokscrape browser search and top-level comments | implemented; bounded live route with recorded errors/coverage |
+| Native TikTok video search | **not claimed; browser route is unofficial and intermittent** |
 | MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested; fixture-backed and synchronous |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
@@ -81,8 +81,50 @@ proxy or standard proxy environment.
 The MCP server implements JSON-RPC 2.0 over newline-delimited stdio and exposes
 `start_search`, `get_job_status`, `get_job_results`, `get_corpus`, and
 `get_evidence`. `start_search` calls the fixture-backed job runner synchronously;
-it does not enqueue background work. Search via `run`, HTTP `serve`, and MCP
-still replay only a local fixture.
+it does not enqueue background work. MCP remains fixture-backed; the CLI and
+HTTP `serve` can opt into bounded browser collection.
+
+## Live browser collection
+
+Install the opt-in live dependencies (Tokscrape `0.5.1` and its Patchright
+browser extra; the base install and tests remain offline):
+
+```bash
+uv pip install -e '.[dev,live]' --python .venv/bin/python
+
+# Optional; set an approved proxy and a host Chromium executable if needed.
+export TIKTOK_PROXY=http://127.0.0.1:10808
+export TIKTOK_CHROMIUM_PATH=/run/current-system/sw/bin/chromium
+
+.venv/bin/python -m agents_tiktok --db data/live.sqlite3 run \
+    "AI router" --live --profile quick --videos 3 --comments 3
+```
+
+`--proxy`, `--chromium`, `--videos`, `--comments` and `--profile-dir` can also
+be passed directly. The browser profile is a dedicated anonymous profile at
+`~/.cache/agents-tiktok/browser-profile` by default; `TIKTOK_PROFILE_DIR` can
+change it. It persists public TikTok cookies/device state to improve repeat
+retrieval. Never point it at a signed-in browser profile or add its contents to
+source control. The collector performs public, read-only search and top-level
+comment reads, with no account, posting, or engagement actions. `quick`, `wide`,
+and `very_deep` cap pages, item counts and comments; command-line caps can reduce
+but never exceed the selected profile. Tokscrape requests 12 search entries per
+API page and up to 50 comments per comment page, then the adapter enforces its
+configured item limits. Replies are not collected.
+
+The run record stores endpoint page cursors, `has_more`, returned item counts,
+request timings, limits and errors. Video rows retain the returned URL, caption,
+ID, normalized comments and raw public payload. Transient empty API responses,
+nonzero API status codes and connection failures are errors; partial records are
+retained with a `partial` run status. A successful response with no matching
+videos is distinct from a failed response. No coverage completeness is implied.
+
+### Tokscrape attribution and license
+
+The optional adapter depends on [Antoine Paix's Tokscrape](https://github.com/AntoinePaix/tokscrape)
+`0.5.1`, which is MIT-licensed. Tokscrape is installed as a pinned third-party
+dependency; its source is not copied or vendored here. See the upstream
+[MIT license](https://github.com/AntoinePaix/tokscrape/blob/v0.5.1/LICENSE).
 
 ## Tests
 

@@ -2,13 +2,14 @@
 
 Recorded so later work does not re-litigate them silently.
 
-## D1 — No live access is claimed
+## D1 — Live collection is explicit, bounded and attributable
 
-The project started while external GitHub and TikTok access were unavailable.
-Rather than invent observed behaviour, the collector boundary is a `Transport`
-callable. `FixtureTransport` (local JSON) is the only implementation. Any
-future live collector plugs in there and must record real pages, cursors,
-errors and unavailable fields before any coverage claim is made.
+The initial repository shipped only `FixtureTransport`; that remains the
+offline deterministic transport. A separately implemented, opt-in
+`TikTokBrowserAdapter` uses Tokscrape `0.5.1` for public browser-signed search
+and top-level comments. Its dependency is optional. Every run records actual
+page cursors, counts, limits and errors; neither successful bounded samples nor
+search-engine/API results imply complete coverage.
 
 ## D2 — Evidence is a generic table, not columns on rows
 
@@ -54,10 +55,11 @@ was stored, not proof of complete coverage.
 
 The MCP server implements JSON-RPC 2.0 over newline-delimited stdio without
 adding a runtime dependency. Its tools call the existing job, repository and
-result layers. The bundled CLI requires a local fixture; `start_search` runs
-synchronously because there is no queue or live collector. Tool descriptions
-and responses must not imply live TikTok access, background execution or
-complete corpus coverage.
+result layers. The MCP CLI requires a local fixture; `start_search` runs
+synchronously because it has no queue or background worker. This MCP path does
+not opt into live collection. Separate CLI and HTTP API paths may use the
+optional bounded browser adapter; tool descriptions and responses must not
+imply background execution or complete corpus coverage.
 
 ## D9 — Search-index discovery is a distinct, bounded fallback
 
