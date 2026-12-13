@@ -5,15 +5,16 @@ Ordered by what blocks the most value.
 1. **Native TikTok discovery and overall coverage.** The bounded search-index
    fallback and optional live Tokscrape browser adapter are implemented, but
    indexed URLs are not native-search results and neither route guarantees
-   completeness. Index challenges/empty payloads and browser request errors must
-   remain explicit failures, not zero-result success. See
-   `INDEX_DISCOVERY_SMOKE.md` and the bounded browser smoke recorded in project
-   history; recheck unique video IDs/URLs and comments across queries.
-2. **Live comment endpoint stability and coverage.** The public comment/reply
-   routes and Tokscrape top-level comment adapter are unofficial and may change,
-   rate-limit, or return incomplete data. Profiles cap pages, comment counts,
-   reply threads and requests; the browser adapter does not collect replies.
-   Persisted cursors/errors describe observed coverage, not all TikTok comments.
+   completeness. A provider-neutral retry/failover router records attempts and
+   page trace, but is not wired into the default CLI. Index challenges/empty
+   payloads and browser request errors must remain explicit failures, not
+   zero-result success. See `INDEX_DISCOVERY_SMOKE.md`; recheck unique video
+   IDs/URLs and comments across queries.
+2. **Live comment endpoint stability and coverage.** Public comment/reply routes
+   and Tokscrape top-level comment collection are unofficial and may change,
+   rate-limit, or return incomplete data. Profiles cap pages and item counts;
+   browser collection does not fetch replies. Persisted cursors/errors describe
+   observed coverage, not all TikTok comments.
 3. **Collector hardening.** Tokscrape `0.5.1` provides bounded search and
    top-level comment pagination. Continue bounded live smoke checks across
    distinct queries and verify actual IDs, URLs, and comments before making

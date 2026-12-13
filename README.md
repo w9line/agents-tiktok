@@ -9,7 +9,8 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 > top-level comment reads, but requests may fail intermittently. Empty/challenged
 > responses and connection failures are recorded as errors, never successful
 > zero-result searches. All sources are bounded samples, not complete coverage.
-> Search-index results are not page-verified. See [model configuration](docs/MODEL_ADAPTERS.md),
+> The provider-neutral discovery router adds bounded retries/failover and attempt
+> traces, but is not wired into the default CLI. See [model configuration](docs/MODEL_ADAPTERS.md),
 > [index smoke](docs/INDEX_DISCOVERY_SMOKE.md), and [open gaps](docs/OPEN_GAPS.md).
 
 ## What exists today
@@ -23,11 +24,16 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Bounded live comment/reply collection for a supplied video ID | implemented; unofficial endpoints, incomplete coverage is possible |
 | Search-index video discovery (Bing, DuckDuckGo) | implemented; bounded; challenges/errors are unavailable, never success |
 | Optional Tokscrape browser search and top-level comments | implemented; bounded live route with recorded errors/coverage |
-| Native TikTok video search | **not claimed; browser route is unofficial and intermittent** |
+| Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; caller supplies adapters |
 | MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested; fixture-backed and synchronous |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
+
+`DiscoveryAdapterRouter` wraps application-supplied `SourceAdapter` implementations
+(for example, the index-discovery adapter or live browser adapter) and can be
+passed to `run_job` or an API adapter factory. It records bounded retry/fallback
+attempts and pages; the router is not wired into the default CLI.
 
 ## Quick start
 
@@ -160,7 +166,8 @@ src/agents_tiktok/
   models.py      record dataclasses + content hashing
   repository.py  upserts, dedup, evidence, findings, ingest_batch
   sources.py     fixture adapter + bounded TikTok comment/reply adapter
-  discovery.py   configurable public-index backends + explicit error/status reports
+  discovery.py   public search-index adapters/statuses; re-exports bounded router API
+  discovery_router.py  provider-neutral bounded retry/failover and attempt tracing
   jobs.py        job execution and per-run reports
   api.py         stdlib HTTP API
   mcp_server.py  MCP stdio tools over the same local job/corpus layers

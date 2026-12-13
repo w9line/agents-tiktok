@@ -24,6 +24,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
+from .discovery_router import MAX_ADAPTERS as MAX_ADAPTERS
+from .discovery_router import MAX_RETRIES_PER_ADAPTER as MAX_RETRIES_PER_ADAPTER
+from .discovery_router import DiscoveryAdapterError as DiscoveryAdapterError
+from .discovery_router import DiscoveryAdapterRouter as DiscoveryAdapterRouter
+from .discovery_router import DiscoveryError as DiscoveryError
 from .models import CollectionBatch, VideoRecord, VideoWithComments
 from .sources import SEARCH_PROFILES
 

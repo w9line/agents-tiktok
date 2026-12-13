@@ -73,3 +73,15 @@ partial availability produce `partial`. Search-index discovery is not native
 TikTok search, video-page verification, or evidence of complete/current
 coverage, and a per-backend challenge (e.g. DuckDuckGo HTTP 202) is recorded as
 `unavailable` — it is never surfaced as a live success.
+
+## D10 — Discovery routing is bounded and provider-neutral
+
+`DiscoveryAdapterRouter` accepts up to eight named adapters and defaults to one
+retry per adapter (hard maximum five). It retries common transient network
+exceptions and explicit no-data failures; invalid provider responses fall
+through immediately. A zero-result response is trusted only when it reports at
+least one fetched page. Failures are retained as ordered per-adapter attempts,
+including reported pages; a successful fallback is marked `partial` in the job
+and its failed-provider pages are included in run coverage. The router is
+orchestration only and is not wired into the default CLI; callers may pass the
+search-index or browser adapter explicitly.
