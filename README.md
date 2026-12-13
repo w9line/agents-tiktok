@@ -2,12 +2,13 @@
 
 Provenance-first research corpus for **agent-accessible** TikTok search.
 
-> **Status: storage and API foundation only.** Nothing in this repository has
+> **Status: storage, API and configurable model-analysis foundation.** Nothing in this repository has
 > been run against live TikTok. There is no live collector, no signature
 > bypass, and no claim that the bundled payload shape matches any current
-> TikTok endpoint. The only transport shipped is `FixtureTransport`, which
-> replays a local JSON file. Live collection is an explicit open task
-> (see [docs/OPEN_GAPS.md](docs/OPEN_GAPS.md)).
+> TikTok endpoint. Source collection remains fixture-backed; model adapters are
+> separate and only contact explicitly configured LiteLLM endpoints
+> (see [docs/MODEL_ADAPTERS.md](docs/MODEL_ADAPTERS.md)). Live collection is an
+> explicit open task (see [docs/OPEN_GAPS.md](docs/OPEN_GAPS.md)).
 
 ## What exists today
 
@@ -19,7 +20,8 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Evidence rows with source URL, quote, locator, capture time | implemented + tested |
 | Async-style jobs with bounded profiles (quick / wide / very_deep) | implemented + tested |
 | HTTP API: jobs, results, evidence drill-down | implemented + tested |
-| MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested (fixture-backed) |
+|| MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested (fixture-backed; synchronous runner) |
+|| Per-comment GigaChat and explicit Jev typed-decision adapters | implemented + fixture-tested; see [configuration](docs/MODEL_ADAPTERS.md) |
 | Live TikTok collector | **not implemented** |
 | Web UI, meaning graph, schedules | not implemented |
 
@@ -60,7 +62,7 @@ not access live TikTok. Results report stored coverage only.
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -m pytest -q
 ```
 
 The suite is fully offline: no DNS, no network sockets to external hosts, the
@@ -89,7 +91,8 @@ src/agents_tiktok/
   jobs.py        job execution and per-run reports
   api.py         stdlib HTTP API
   mcp_server.py  MCP stdio tools over the same local job/corpus layers
+  model_adapters.py  per-comment GigaChat and explicit Jev typed adapters
   __main__.py    CLI
 tests/           offline pytest suite + fixture payload
-docs/            decisions and open gaps
+docs/            decisions, model adapter contract and open gaps
 ```
