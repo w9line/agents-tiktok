@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f7f6f2">
+    <meta name="description" content="A provenance-first register of collection runs, stored observations, citations and findings.">
+    <title>Corpus register · agents-tiktok</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="styles.css">
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="masthead">
+      <div class="wrap">
+        <div class="identity">
+          <h1>Corpus<br>register<span aria-hidden="true">.</span></h1>
+          <p>Collection runs and their evidence, as recorded. No inferred results.</p>
+        </div>
+        <div class="endpoint" aria-label="API status">
+          <div><span class="status-dot" id="api-dot" data-state="checking"></span><span id="api-status">checking API</span></div>
+          <div id="api-address">/api · same-origin proxy</div>
+          <button type="button" class="btn btn-ghost" id="refresh" style="margin-top:8px; min-height:32px; padding:5px 10px;">Refresh register</button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="band" id="runs" aria-labelledby="runs-heading">
+        <div class="wrap">
+          <div class="band-head">
+            <h2 id="runs-heading">Collection runs</h2>
+            <span class="count" id="runs-count">loading</span>
+          </div>
+          <div id="runs-state" class="empty-block" role="status">Loading <code>GET /api/jobs?limit=100</code>…</div>
+          <div id="runs-table-wrap" hidden>
+            <table class="register">
+              <caption>Choose a run to inspect its task report and stored records.</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Run</th>
+                  <th scope="col">Query</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" data-optional>Profile</th>
+                  <th scope="col" data-optional>Started</th>
+                  <th scope="col" class="num">Pages</th>
+                </tr>
+              </thead>
+              <tbody id="runs-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="task" aria-labelledby="task-heading">
+        <div class="wrap">
+          <div class="band-head">
+            <h2 id="task-heading">Selected task</h2>
+            <span class="count" id="task-label">no run selected</span>
+          </div>
+          <div class="task-grid">
+            <div id="task-state" class="empty-block">Select a collection run above to inspect what was stored.</div>
+            <form id="launch-form" class="launch">
+              <h3>Start a collection task</h3>
+              <p class="lead">The API accepts the query and profile. Availability depends on its configured source adapter.</p>
+              <div class="field">
+                <label for="query">Search query</label>
+                <input id="query" name="query" required maxlength="240" autocomplete="off" placeholder="e.g. delivery app">
+              </div>
+              <div class="field">
+                <label for="profile">Bounded profile</label>
+                <select id="profile" name="profile">
+                  <option value="quick">quick · 1 page</option>
+                  <option value="wide">wide · up to 5 pages</option>
+                  <option value="very_deep">very_deep · up to 20 pages</option>
+                </select>
+              </div>
+              <button class="btn" id="submit-job" type="submit"><span>Launch task</span><span aria-hidden="true">↗</span></button>
+              <div class="form-msg" id="form-message" role="status" aria-live="polite"></div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <section class="graph-band" id="graph" aria-labelledby="graph-heading">
+        <div class="wrap">
+          <div class="band-head">
+            <h2 id="graph-heading">Evidence graph</h2>
+            <span class="count" id="graph-count">select a run</span>
+          </div>
+          <div class="graph-stage" id="graph-stage">
+            <svg id="graph-svg" viewBox="0 0 1000 560" role="group" aria-label="Interactive evidence graph. Drag nodes to rearrange; select a node to inspect its stored record." hidden>
+              <g id="graph-world">
+                <g id="graph-edges" aria-hidden="true"></g>
+                <g id="graph-nodes"></g>
+              </g>
+            </svg>
+            <div class="graph-empty" id="graph-empty">
+              <strong>Graph not populated</strong>
+              <span>Select a run. Nodes and links are drawn only from its API results, stored evidence rows and cited findings. No semantic-similarity edges are invented.</span>
+            </div>
+          </div>
+          <div class="graph-tools" id="graph-tools" hidden>
+            <label><input id="hide-isolated" type="checkbox" checked> hide isolated nodes</label>
+            <button type="button" class="btn btn-ghost" id="graph-reset" style="min-height:30px; padding:4px 9px; color:var(--void-ink); border-color:var(--void-line);">Reset view</button>
+            <ul class="legend" aria-label="Graph node types">
+              <li><i data-k="run"></i>run</li>
+              <li><i data-k="video"></i>video</li>
+              <li><i data-k="comment"></i>comment</li>
+              <li><i data-k="finding"></i>finding</li>
+              <li><i data-k="evidence"></i>evidence</li>
+            </ul>
+          </div>
+          <div class="node-panel" id="node-panel" aria-live="polite" hidden></div>
+        </div>
+      </section>
+
+      <section class="band" id="results" aria-labelledby="results-heading">
+        <div class="wrap">
+          <div class="band-head">
+            <h2 id="results-heading">Stored records</h2>
+            <span class="count" id="results-count">select a run</span>
+          </div>
+          <div id="results-state" class="empty-block">Results for the selected run will appear here with their source URLs and evidence ids.</div>
+          <ul id="results-list" class="results" hidden></ul>
+        </div>
+      </section>
+
+      <section class="band" id="findings" aria-labelledby="findings-heading">
+        <div class="wrap">
+          <div class="band-head">
+            <h2 id="findings-heading">Cited findings</h2>
+            <span class="count" id="findings-count">loading</span>
+          </div>
+          <div id="findings-state" class="empty-block" role="status">Loading <code>GET /api/findings</code>…</div>
+          <ul class="findings" id="findings-list" hidden></ul>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap">
+        <span>Counts describe what this service stored; they are not proof of complete TikTok coverage.</span>
+        <span>Fixture-backed jobs are local samples, not live TikTok observations.</span>
+      </div>
+    </footer>
+  </body>
+</html>
