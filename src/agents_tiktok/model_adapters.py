@@ -1,8 +1,11 @@
-"""Per-comment relevance analysis through explicitly configured LiteLLM endpoints.
+"""Per-comment relevance analysis through explicitly configured model endpoints.
 
 GigaChat uses LiteLLM's OpenAI-compatible chat-completions route. Jev uses
 LiteLLM's typed OpenAI-Decisions route at ``/v1/decisions`` and does not fall
-back to chat completions. No provider is contacted at import time.
+back to chat completions. ``SystemOneNoulAdapter`` talks directly to a Jev
+SystemOne inference endpoint (a distinct upstream contract from LiteLLM's
+``/v1/decisions``) and is selected only by explicit configuration. No provider
+is contacted at import time.
 """
 
 from __future__ import annotations
@@ -19,6 +22,15 @@ from typing import Any, Literal, Protocol
 Decision = Literal["relevant", "not_relevant", "insufficient_context"]
 DECISIONS = ("relevant", "not_relevant", "insufficient_context")
 ANALYSIS_PROMPT_VERSION = "comment-relevance-recall-v1"
+# Separate version for the SystemOne ``noul`` route: its label comes from a
+# thresholded scalar, not from a chat or choice answer, so annotations are not
+# interchangeable with the earlier prompt/route versions.
+SYSTEMONE_PROMPT_VERSION = "comment-relevance-noul-v1"
+SYSTEMONE_PROVIDER = "jev-systemone"
+DEFAULT_SYSTEMONE_URL = "https://opencode.ai/inference/systemone/v1/systemone"
+# Public, non-secret bearer marker accepted by the public SystemOne route.
+# Credentials are still read from the environment; nothing is hardcoded.
+SYSTEMONE_PUBLIC_BEARER = "public"
 
 # Contract enforced locally for both model paths; a score is not a calibrated
 # probability. `insufficient_context` is an explicit abstention, not a negative.
@@ -111,7 +123,12 @@ class UrllibJsonTransport:
         request = urllib.request.Request(
             url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json", **headers},
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "agents-tiktok/0.1.0",
+                **headers,
+            },
             method="POST",
         )
         try:
@@ -252,6 +269,7 @@ class _PerCommentAdapter:
         self.retry = retry
         self.transport = transport or UrllibJsonTransport()
         self._sleep = sleep
+        self.prompt_version = ANALYSIS_PROMPT_VERSION
 
     def analyze(self, video: VideoContext, comments: Sequence[CommentInput]) -> list[CommentAnalysis]:
         """Analyze every input comment separately, preserving order and failures."""
@@ -296,6 +314,7 @@ class _PerCommentAdapter:
                 provider=self.provider,
                 raw_input=raw_input,
                 raw_response=raw_response,
+                prompt_version=self.prompt_version,
                 **result,
             )
         except ModelAdapterError as exc:
@@ -316,6 +335,7 @@ class _PerCommentAdapter:
             raw_input=raw_input,
             raw_response=raw_response,
             error=error,
+            prompt_version=self.prompt_version,
         )
 
     def _with_retries(self, operation: Callable[[], tuple[dict[str, Any], dict[str, Any]]]):
@@ -672,6 +692,283 @@ class JevTypedDecisionAdapter(_PerCommentAdapter):
         response = self._post(payload)
         try:
             decision = parse_decisions_response(response)
+        except ModelResponseError as exc:
+            exc.raw_response = response
+            raise
+        return decision, response
+
+
+# --- Direct Jev SystemOne (``noul``) route ---------------------------------
+#
+# The SystemOne inference route is a different contract from LiteLLM's
+# ``/v1/decisions``: the request is ``{model, state, questions}`` where every
+# question is ``{"type": "noul", "instructions": str}``, and the response is
+# ``{"model", "answers": {name: {"type": "noul", "noul": float}}, "usage"}``.
+# ``noul`` is a model-produced scalar output, **not** a calibrated probability;
+# the adapter therefore never stores it as ``confidence``. The scalar is mapped
+# to the shared decision enum with explicit thresholds, and ``score`` keeps the
+# raw value so downstream calibration can use it while provenance records that
+# it is uncalibrated.
+
+
+@dataclass(frozen=True)
+class SystemOneConfig:
+    """Configuration for a direct Jev SystemOne ``noul`` endpoint.
+
+    ``endpoint_url`` has no fallback to LiteLLM: omitting it raises
+    :class:`AdapterUnavailable`. The gateway alias (``secret/jev-1.13-free``)
+    and the direct upstream model name (``jev-1.13-free``) are different
+    identifiers; ``model`` is the direct upstream name sent in the body.
+    """
+
+    endpoint_url: str
+    model: str = "jev-1.13-free"
+    api_key_env: str | None = "SYSTEMONE_API_KEY"
+    timeout_seconds: float = 60
+    retry: RetryConfig = field(default_factory=RetryConfig)
+    relevant_threshold: float = 0.5
+    insufficient_threshold: float = 0.4
+    include_auxiliary_questions: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("relevant_threshold", "insufficient_threshold"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise ValueError(f"{name} must be a number from 0 to 1")
+        if self.insufficient_threshold > self.relevant_threshold:
+            raise ValueError("insufficient_threshold cannot exceed relevant_threshold")
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> SystemOneConfig:
+        env = os.environ if environ is None else environ
+        endpoint = (
+            env.get("SYSTEMONE_ENDPOINT_URL")
+            or env.get("SYSTEMONE_URL")
+            or DEFAULT_SYSTEMONE_URL
+        )
+        # The alias is documented (``secret/jev-1.13-free``) but never sent to the
+        # direct route; ``SYSTEMONE_MODEL`` selects the direct upstream name.
+        model = env.get("SYSTEMONE_MODEL") or env.get("SYSTEMONE_UPSTREAM_MODEL") or "jev-1.13-free"
+        if model.startswith("secret/"):
+            raise AdapterUnavailable(
+                "SYSTEMONE_MODEL must be the direct upstream model name (for example "
+                "jev-1.13-free), not a gateway alias such as secret/jev-1.13-free"
+            )
+        return cls(
+            endpoint_url=endpoint,
+            model=model,
+            api_key_env=env.get("SYSTEMONE_API_KEY_ENV", "SYSTEMONE_API_KEY"),
+            timeout_seconds=float(env.get("SYSTEMONE_TIMEOUT_SECONDS", "60")),
+            retry=RetryConfig(
+                attempts=int(env.get("MODEL_RETRY_ATTEMPTS", "3")),
+                backoff_seconds=float(env.get("MODEL_RETRY_BACKOFF_SECONDS", "0.2")),
+            ),
+            relevant_threshold=float(env.get("SYSTEMONE_RELEVANT_THRESHOLD", "0.5")),
+            insufficient_threshold=float(env.get("SYSTEMONE_INSUFFICIENT_THRESHOLD", "0.4")),
+            include_auxiliary_questions=_env_flag(env.get("SYSTEMONE_AUX_QUESTIONS", "")),
+        )
+
+
+def _env_flag(value: str) -> bool:
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+RELEVANCE_INSTRUCTIONS = (
+    "Recall-first: classify this single TikTok comment's relevance to the research "
+    "query in state.research_query, using state.video (description, transcript, OCR) "
+    "and state.parent_comment as context. Answer a high value when the comment has "
+    "plausible supporting evidence for the query, a middling value when a short or "
+    "ambiguous mention could be relevant but context is missing, and a low value only "
+    "when the comment is clearly unrelated. Do not infer missing context. This is an "
+    "advisory label; no collected comment is discarded because of it."
+)
+# Separate question names so an auxiliary answer can never be mistaken for the
+# relevance answer and silently become a confidence in storage.
+CONFIDENCE_QUESTION = "self_confidence"
+CERTAINTY_QUESTION = "certainty"
+
+
+def _systemone_questions(include_auxiliary: bool) -> dict[str, dict[str, Any]]:
+    questions: dict[str, dict[str, Any]] = {
+        RELEVANCE_QUESTION: {"type": "noul", "instructions": RELEVANCE_INSTRUCTIONS}
+    }
+    if include_auxiliary:
+        # Kept apart from ``relevance``; the values are the model's own scalar
+        # outputs and are recorded in raw_response only, never as confidence.
+        questions[CONFIDENCE_QUESTION] = {
+            "type": "noul",
+            "instructions": (
+                "How sure are you about your relevance answer for the commented text "
+                "in state? Higher means more sure."
+            ),
+        }
+        questions[CERTAINTY_QUESTION] = {
+            "type": "noul",
+            "instructions": "How ambiguous is the comment's context? Higher means more ambiguous.",
+        }
+    return questions
+
+
+def _systemone_state(video: VideoContext, comment: CommentInput, parent_text: str | None) -> dict[str, Any]:
+    return {
+        "research_query": video.research_query,
+        "video": {
+            "id": video.video_id,
+            "description": video.description,
+            "transcript": video.transcript,
+            "ocr": video.ocr,
+        },
+        "comment": {"id": comment.comment_id, "text": comment.text},
+        "parent_comment": (
+            {"id": comment.parent_comment_id, "text": parent_text} if parent_text is not None else None
+        ),
+    }
+
+
+def _systemone_scalar(value: Any, name: str, response: dict[str, Any]) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ModelResponseError(
+            f"SystemOne answer '{name}' must report a numeric noul value", raw_response=response
+        )
+    if not 0 <= value <= 1:
+        raise ModelResponseError(
+            f"SystemOne answer '{name}' noul value must be from 0 to 1", raw_response=response
+        )
+    return float(value)
+
+
+def parse_systemone_response(
+    response: dict[str, Any],
+    *,
+    relevant_threshold: float = 0.5,
+    insufficient_threshold: float = 0.4,
+    question: str = RELEVANCE_QUESTION,
+) -> dict[str, Any]:
+    """Parse a SystemOne ``{model, answers, usage}`` response for one comment.
+
+    The relevance answer must be a ``noul`` object with a numeric scalar in
+    ``[0, 1]``. A *missing* (``noul: null``) answer is an explicit abstention and
+    maps to ``insufficient_context``; a *malformed* answer is an error, not a
+    silent negative label. The scalar is kept as ``score`` but never as
+    ``confidence``: it is uncalibrated model output, and no calibrated
+    probability was measured for this route.
+    """
+    if not isinstance(response, dict):
+        raise ModelResponseError("SystemOne response must be a JSON object")
+    model = response.get("model")
+    if not isinstance(model, str) or not model:
+        raise ModelResponseError("SystemOne response is missing a string model", raw_response=response)
+    answers = response.get("answers")
+    if not isinstance(answers, dict):
+        raise ModelResponseError("SystemOne response is missing an answers object", raw_response=response)
+    relevance = answers.get(question)
+    if not isinstance(relevance, dict):
+        raise ModelResponseError(
+            f"SystemOne response is missing the '{question}' answer", raw_response=response
+        )
+    if relevance.get("type") != "noul":
+        raise ModelResponseError(
+            f"SystemOne answer '{question}' type must be 'noul'", raw_response=response
+        )
+    if "noul" not in relevance:
+        raise ModelResponseError(
+            f"SystemOne answer '{question}' is missing the 'noul' value", raw_response=response
+        )
+    raw_value = relevance["noul"]
+    noul: float | None
+    if raw_value is None:
+        noul = None
+        decision: Decision = "insufficient_context"
+    else:
+        noul = _systemone_scalar(raw_value, question, response)
+        if noul >= relevant_threshold:
+            decision = "relevant"
+        elif noul < insufficient_threshold:
+            decision = "not_relevant"
+        else:
+            decision = "insufficient_context"
+    return {
+        "decision": decision,
+        "score": noul,
+        "rationale": "",
+        "evidence_quote": "",
+        "confidence": None,
+    }
+
+
+class SystemOneNoulAdapter(_PerCommentAdapter):
+    """Analyze comments through a direct Jev SystemOne ``noul`` route.
+
+    One request per comment: ``{model, state, questions}``. The relevance answer
+    is ``answers.relevance.noul``. The route's public bearer marker is a
+    published non-secret value; any real credential is read only from the
+    environment variable named by ``api_key_env`` and never logged or stored.
+    """
+
+    provider = SYSTEMONE_PROVIDER
+
+    def __init__(
+        self,
+        config: SystemOneConfig,
+        *,
+        transport: JsonTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        api_key: str | None = None,
+    ) -> None:
+        if not config.endpoint_url:
+            raise AdapterUnavailable("Jev SystemOne endpoint URL is required")
+        super().__init__(
+            endpoint_url=config.endpoint_url,
+            model=config.model,
+            api_key_env=None,  # resolved explicitly below; see ``_headers``
+            timeout_seconds=config.timeout_seconds,
+            retry=config.retry,
+            transport=transport,
+            sleep=sleep,
+        )
+        self.prompt_version = SYSTEMONE_PROMPT_VERSION
+        self.relevant_threshold = config.relevant_threshold
+        self.insufficient_threshold = config.insufficient_threshold
+        self.questions = _systemone_questions(config.include_auxiliary_questions)
+        if api_key is not None:
+            self._api_key = api_key
+        elif config.api_key_env:
+            self._api_key = os.environ.get(config.api_key_env) or SYSTEMONE_PUBLIC_BEARER
+        else:
+            self._api_key = SYSTEMONE_PUBLIC_BEARER
+
+    @classmethod
+    def from_env(
+        cls, *, transport: JsonTransport | None = None, environ: Mapping[str, str] | None = None
+    ) -> SystemOneNoulAdapter:
+        return cls(SystemOneConfig.from_env(environ), transport=transport)
+
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        headers: dict[str, str] = {}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return self.transport.post_json(self.endpoint_url, payload, headers, self.timeout_seconds)
+
+    def _build_payload(
+        self, video: VideoContext, comment: CommentInput, parent_text: str | None
+    ) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "state": _systemone_state(video, comment, parent_text),
+            "questions": self.questions,
+        }
+
+    def _invoke_and_validate(
+        self, video: VideoContext, comment: CommentInput, parent_text: str | None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        payload = self._build_payload(video, comment, parent_text)
+        response = self._post(payload)
+        try:
+            decision = parse_systemone_response(
+                response,
+                relevant_threshold=self.relevant_threshold,
+                insufficient_threshold=self.insufficient_threshold,
+            )
         except ModelResponseError as exc:
             exc.raw_response = response
             raise

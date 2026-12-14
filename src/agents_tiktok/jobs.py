@@ -18,11 +18,13 @@ from typing import Any
 from .discovery import DiscoveryError
 from .model_adapters import (
     ANALYSIS_PROMPT_VERSION,
+    SYSTEMONE_PROMPT_VERSION,
     AdapterUnavailable,
     CommentAnalysis,
     CommentInput,
     GigaChatAdapter,
     JevTypedDecisionAdapter,
+    SystemOneNoulAdapter,
     VideoContext,
 )
 from .models import CollectionBatch
@@ -31,6 +33,15 @@ from .sources import SEARCH_PROFILES, SourceAdapter
 
 DEFAULT_ANALYSIS_BATCH_SIZE = 20
 MAX_ANALYSIS_BATCH_SIZE = 128
+
+# ``comment_analysis.provider`` values produced by each selectable provider.
+# ``systemone`` is the direct Jev SystemOne ``noul`` route; ``jev`` remains the
+# LiteLLM ``/v1/decisions`` route. They are separate contracts, not aliases.
+PROVIDER_LABELS = {
+    "jev": "jev-typed",
+    "systemone": "jev-systemone",
+    "gigachat": "gigachat",
+}
 
 
 def _configured_analysis(
@@ -43,7 +54,7 @@ def _configured_analysis(
     provider = (
         str(getattr(adapter, "provider", "custom"))
         if adapter is not None
-        else {"jev": "jev-typed", "gigachat": "gigachat"}.get(selected, selected or None)
+        else PROVIDER_LABELS.get(selected, selected or None)
     )
     model = str(getattr(adapter, "model", "custom")) if adapter is not None else None
     setup_error = None
@@ -70,13 +81,24 @@ def _configured_analysis(
             elif selected == "jev":
                 adapter = JevTypedDecisionAdapter.from_env()
                 model = adapter.model
+            elif selected == "systemone":
+                adapter = SystemOneNoulAdapter.from_env()
+                model = adapter.model
             else:
-                raise AdapterUnavailable("COMMENT_ANALYSIS_PROVIDER must be 'gigachat' or 'jev'")
+                raise AdapterUnavailable(
+                    "COMMENT_ANALYSIS_PROVIDER must be 'gigachat', 'jev' or 'systemone'"
+                )
         except Exception as exc:  # noqa: BLE001 - model setup must not block source ingestion
             setup_error = f"{type(exc).__name__}: {exc}"
-            model = os.environ.get("GIGACHAT_MODEL") if selected == "gigachat" else (
-                os.environ.get("JEV_MODEL", "jev") if selected == "jev" else "unconfigured"
-            )
+            if selected == "gigachat":
+                model = os.environ.get("GIGACHAT_MODEL")
+            elif selected == "jev":
+                model = os.environ.get("JEV_MODEL", "jev")
+            elif selected == "systemone":
+                # Direct upstream name, never the gateway alias.
+                model = os.environ.get("SYSTEMONE_MODEL", "jev-1.13-free")
+            else:
+                model = "unconfigured"
     if adapter is not None or selected:
         setup_error = setup_error or batch_config_error
     if explicit_adapter is not None and not provider:
@@ -105,7 +127,12 @@ def _video_context(video: Any, query: str) -> VideoContext:
 
 
 def _analysis_error(
-    video: VideoContext, comment: CommentInput, provider: str, model: str, error: str
+    video: VideoContext,
+    comment: CommentInput,
+    provider: str,
+    model: str,
+    error: str,
+    prompt_version: str = ANALYSIS_PROMPT_VERSION,
 ) -> CommentAnalysis:
     return CommentAnalysis(
         comment_id=comment.comment_id,
@@ -133,6 +160,7 @@ def _analysis_error(
             ),
         },
         error=error[:500],
+        prompt_version=prompt_version,
     )
 
 
@@ -146,6 +174,7 @@ def _analyze_item(
     model: str,
     batch_size: int,
     setup_error: str | None,
+    analysis_prompt_version: str,
     seen_comment_ids: set[int],
     summary: dict[str, Any],
     pages_fetched: int,
@@ -189,7 +218,10 @@ def _analyze_item(
         summary["batches"] += 1
         comments = [comment for comment, _ in prepared]
         if setup_error:
-            results = [_analysis_error(video, c, provider, model, setup_error) for c in comments]
+            results = [
+                _analysis_error(video, c, provider, model, setup_error, analysis_prompt_version)
+                for c in comments
+            ]
         elif adapter is None:
             continue
         else:
@@ -201,7 +233,10 @@ def _analyze_item(
                     raise ValueError("model adapter result mapping did not match the input comments")
             except Exception as exc:  # noqa: BLE001 - retain every collected comment on model failures
                 error = f"{type(exc).__name__}: {exc}"[:500]
-                results = [_analysis_error(video, c, provider, model, error) for c in comments]
+                results = [
+                    _analysis_error(video, c, provider, model, error, analysis_prompt_version)
+                    for c in comments
+                ]
         for (_, target), result in zip(prepared, results, strict=True):
             try:
                 repo.add_comment_analysis(
@@ -210,7 +245,7 @@ def _analyze_item(
                     source_evidence_id=target["source_evidence_id"],
                     provider=result.provider or provider,
                     model=result.model or model,
-                    prompt_version=result.prompt_version or ANALYSIS_PROMPT_VERSION,
+                    prompt_version=result.prompt_version or analysis_prompt_version,
                     status=result.status,
                     decision=result.decision,
                     score=result.score,
@@ -296,12 +331,17 @@ def run_job(
     analysis_enabled = analyzer is not None or analysis_setup_error is not None
     analysis_provider = selected_provider or "unconfigured"
     analysis_model = selected_model or "unconfigured"
+    analysis_prompt_version = (
+        str(getattr(analyzer, "prompt_version", SYSTEMONE_PROMPT_VERSION))
+        if analysis_provider == "jev-systemone"
+        else ANALYSIS_PROMPT_VERSION
+    )
     analysis_summary: dict[str, Any] = {
         "enabled": analysis_enabled,
         "status": "running" if analysis_enabled else "disabled",
         "provider": analysis_provider if analysis_enabled else None,
         "model": analysis_model if analysis_enabled else None,
-        "prompt_version": ANALYSIS_PROMPT_VERSION if analysis_enabled else None,
+        "prompt_version": analysis_prompt_version if analysis_enabled else None,
         "batch_size": analysis_batch_size,
         "batch_semantics": "bounded local batches; one model request per comment",
         "advisory_only": True,
@@ -443,6 +483,7 @@ def run_job(
                     analysis_model,
                     analysis_batch_size,
                     analysis_setup_error,
+                    analysis_prompt_version,
                     analyzed_comment_ids,
                     analysis_summary,
                     pages,

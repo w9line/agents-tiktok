@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from agents_tiktok.api import _run_results
 from agents_tiktok.jobs import job_report, run_job
-from agents_tiktok.model_adapters import CommentAnalysis
+from agents_tiktok.model_adapters import SYSTEMONE_PROMPT_VERSION, CommentAnalysis
 from agents_tiktok.models import (
     CollectionBatch,
     CommentRecord,
@@ -47,6 +47,7 @@ class FixtureAdapter:
 class RecordingAnalyzer:
     provider = "synthetic"
     model = "test-model-v1"
+    prompt_version = "comment-relevance-recall-v1"
 
     def __init__(self):
         self.calls = []
@@ -73,6 +74,7 @@ class RecordingAnalyzer:
                     ),
                 },
                 raw_response={"decision": "synthetic"},
+                prompt_version=self.prompt_version,
             )
             for comment in comments
         ]
@@ -213,6 +215,37 @@ def test_selected_but_unconfigured_model_records_errors_without_failing_collecti
     assert all("/v1/decisions" in row["error"] for row in rows)
     assert all(row["source_evidence_id"] is not None for row in rows)
     assert job_report(conn, outcome.run_id)["run"]["meta"]["comment_analysis"]["status"] == "failed"
+
+
+def test_systemone_provider_is_wired_to_job_storage_and_distinct_prompt_version(conn, monkeypatch):
+    from agents_tiktok.jobs import SystemOneNoulAdapter
+
+    class FakeSystemOne(RecordingAnalyzer):
+        provider = "jev-systemone"
+        model = "jev-1.13-free"
+        prompt_version = SYSTEMONE_PROMPT_VERSION
+
+    analyzer = FakeSystemOne()
+    monkeypatch.setenv("COMMENT_ANALYSIS_PROVIDER", "systemone")
+    monkeypatch.setattr(SystemOneNoulAdapter, "from_env", lambda: analyzer)
+
+    outcome = run_job(conn, FixtureAdapter(), query="synthetic direct inference adapter")
+
+    assert outcome.status == "succeeded"
+    rows = conn.execute(
+        "SELECT provider, model, prompt_version, confidence, decision "
+        "FROM comment_analysis WHERE run_id = ?",
+        (outcome.run_id,),
+    ).fetchall()
+    assert len(rows) == 4
+    assert all(row["provider"] == "jev-systemone" for row in rows)
+    assert all(row["model"] == "jev-1.13-free" for row in rows)
+    assert all(row["prompt_version"] == SYSTEMONE_PROMPT_VERSION for row in rows)
+    assert all(row["confidence"] is None for row in rows)
+    meta = job_report(conn, outcome.run_id)["run"]["meta"]["comment_analysis"]
+    assert meta["provider"] == "jev-systemone"
+    assert meta["model"] == "jev-1.13-free"
+    assert meta["prompt_version"] == SYSTEMONE_PROMPT_VERSION
 
 
 def test_analysis_is_disabled_unless_provider_is_explicitly_selected(conn, monkeypatch):
