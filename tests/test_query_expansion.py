@@ -99,14 +99,91 @@ def test_free_router_seed_expands_to_requested_ai_search_terms():
 
 def test_expansion_is_compositional_for_arbitrary_topics_not_just_ai_terms():
     terms, _omitted = expand_query("home router", max_terms=32)
+    phrases = [term for term in terms if term["kind"] == "phrase"]
     texts = {term["text"] for term in terms}
 
     assert "home router" in texts
     assert "free home router" in texts
     assert "free API home router" in texts
-    assert "бесплатный home router" in texts
-    assert "безлимитные home router" in texts
+    assert "бесплатный home router" not in texts
+    assert "безлимитные home router" not in texts
     assert "#homerouter" in texts
+    assert all(term["language"] == "en" for term in phrases)
+    assert all(term["topic_translation"] == "seed_preserved" for term in phrases)
+
+
+@pytest.mark.parametrize(
+    ("seed", "language", "expected", "forbidden"),
+    [
+        ("рецепт борща", "ru", "бесплатный рецепт борща", "free рецепт борща"),
+        ("borscht recipe", "en", "free borscht recipe", "бесплатный borscht recipe"),
+        ("домашний хлеб", "ru", "безлимитные домашний хлеб", "unlimited домашний хлеб"),
+        ("homemade bread", "en", "unlimited homemade bread", "безлимитные homemade bread"),
+        ("женский футбол", "ru", "бесплатные апи женский футбол", "free API женский футбол"),
+        ("women's football", "en", "free API women's football", "бесплатные апи women's football"),
+    ],
+)
+def test_non_ai_food_recipe_and_sports_topics_stay_in_seed_language(
+    seed: str, language: str, expected: str, forbidden: str
+):
+    terms, _omitted = expand_query(seed, max_terms=32)
+    phrases = [term for term in terms if term["kind"] == "phrase"]
+
+    assert seed in {term["text"] for term in phrases}
+    assert expected in {term["text"] for term in phrases}
+    assert forbidden not in {term["text"] for term in phrases}
+    assert all(term["language"] == language for term in phrases)
+    assert all(term["topic_translation"] == "seed_preserved" for term in phrases)
+
+
+def test_mixed_seed_is_preserved_without_inventing_a_language_or_translation():
+    terms, _omitted = expand_query("домашний router", max_terms=32)
+    phrases = [term for term in terms if term["kind"] == "phrase"]
+
+    assert [term["text"] for term in phrases] == ["домашний router"]
+    assert phrases[0]["language"] == "mixed"
+    assert phrases[0]["topic_translation"] == "seed_preserved"
+
+
+def test_ai_alias_provenance_is_attached_only_to_terms_with_a_localized_topic():
+    terms, _omitted = expand_query("фри роутеры", max_terms=32)
+    phrases = [term for term in terms if term["kind"] == "phrase"]
+
+    seed = next(term for term in phrases if term["expansion_reason"] == "seed")
+    assert seed["topic_translation"] == "seed_preserved"
+    translated_seed = next(term for term in phrases if term["text"] == "AI")
+    assert translated_seed["expansion_reason"] == "heuristic_ai_alias"
+    assert translated_seed["topic_translation"] == "heuristic_ai_alias"
+    assert all(
+        term["topic_translation"] == "heuristic_ai_alias"
+        for term in phrases
+        if term["expansion_reason"] != "seed"
+    )
+
+
+def test_router_word_in_unrelated_topic_does_not_trigger_ai_alias():
+    for seed, language in (("домашний роутер", "ru"), ("free router security", "en")):
+        terms, _omitted = expand_query(seed, max_terms=32)
+        phrases = [term for term in terms if term["kind"] == "phrase"]
+
+        assert all(term["topic_translation"] == "seed_preserved" for term in phrases)
+        assert all(term["language"] == language for term in phrases)
+        assert not any(term["text"] in {"ИИ", "AI"} for term in phrases)
+        assert not any(term["text"].startswith("free ") and term["text"] == "free AI" for term in phrases)
+
+
+def test_partial_ai_match_is_labeled_mixed_not_mislabeled_as_russian():
+    terms, _omitted = expand_query("AI router", max_terms=32)
+    phrases = {term["text"]: term for term in terms if term["kind"] == "phrase"}
+
+    assert phrases["AI router"]["language"] == "en"
+    assert phrases["ИИ router"]["language"] == "mixed"
+    assert phrases["ИИ router"]["topic_translation"] == "heuristic_ai_translation"
+    assert phrases["бесплатный ИИ router"]["language"] == "mixed"
+    assert all(
+        term["language"] in {"en", "mixed"}
+        for term in phrases.values()
+    )
 
 
 def test_profile_budgets_are_hard_caps_and_report_truncated_terms():

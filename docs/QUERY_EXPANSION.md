@@ -3,11 +3,17 @@
 `--live` jobs expand the supplied seed into bounded Russian/English search
 terms. The planner is deterministic and compositional: it keeps the original
 subject, adds availability/API/unlimited/abuse-scheme/secret-API phrase forms,
-and derives distinct literal hashtag forms. It preserves arbitrary subjects
-rather than choosing from a closed topic list. A small, explicitly heuristic
+and derives distinct literal hashtag forms. Arbitrary RU and EN subjects are
+expanded only with modifiers in the seed's language; the topic itself is kept
+verbatim because no general translation is assumed. Mixed-script or
+language-unknown seeds stay literal. Query language metadata reports `mixed`
+when both Cyrillic and Latin letters occur. A small, explicitly heuristic
 alias maps common AI terms (`ИИ`, `нейросеть`, `AI`, `artificial intelligence`)
-and the requested `фри роутеры` / `free router(s)` shorthand to `ИИ` / `AI`.
-The alias is recorded as `heuristic_ai_alias`; it is not a verified translation
+and the standalone `фри роутер…` / `free router(s)` shorthand to `ИИ` / `AI`.
+AI token replacements remain heuristic, so a partially localized topic such as
+`AI router` is labeled `mixed`, not falsely labeled Russian. The alias is
+recorded as `heuristic_ai_alias` only on terms whose topic was actually
+rewritten; other terms say `seed_preserved`. It is not a verified translation
 or a factual claim.
 
 ## Budgets and routes

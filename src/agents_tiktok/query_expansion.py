@@ -36,9 +36,13 @@ class SearchTerm(dict):
 
 
 def _language(text: str) -> str:
-    if re.search(r"[А-Яа-яЁё]", text):
+    has_ru = re.search(r"[А-Яа-яЁё]", text) is not None
+    has_en = re.search(r"[A-Za-z]", text) is not None
+    if has_ru and has_en:
+        return "mixed"
+    if has_ru:
         return "ru"
-    if re.search(r"[A-Za-z]", text):
+    if has_en:
         return "en"
     return "und"
 
@@ -46,12 +50,12 @@ def _language(text: str) -> str:
 _AI_RU = re.compile(r"(?i)искусственн\w*\s+интеллект\w*|нейросет\w*|\bии\b")
 _AI_EN = re.compile(r"(?i)\bartificial\s+intelligence\b|\bai\b")
 _ROUTER_AI_CONTEXT = re.compile(
-    r"(?i)(?:\bфри\b|\bfree\b).*(?:роутер\w*|router\w*)|(?:роутер\w*|router\w*).*(?:\bфри\b|\bfree\b)"
+    r"(?i)(?:фри\s+роутер\w*|free\s+routers?)"
 )
 
 
 def _has_ai_router_alias(query: str) -> bool:
-    return _ROUTER_AI_CONTEXT.search(query) is not None
+    return _ROUTER_AI_CONTEXT.fullmatch(query.strip()) is not None
 
 
 def _localized_topic(query: str, language: str) -> str:
@@ -77,8 +81,26 @@ def _candidate_terms(query: str) -> list[dict[str, Any]]:
     source_language = _language(query)
     topic_ru = _localized_topic(query, "ru")
     topic_en = _localized_topic(query, "en")
+    ai_translation_languages = {
+        language
+        for language, topic in (("ru", topic_ru), ("en", topic_en))
+        if language != source_language and topic.casefold() != query.casefold()
+    }
+    if source_language in {"ru", "en"}:
+        expansion_languages = (source_language, *sorted(ai_translation_languages))
+    else:
+        # Mixed-script and language-unknown seeds stay literal until a valid
+        # translation can be established.
+        expansion_languages = ()
+
+    def topic_provenance(language: str) -> str:
+        localized = topic_ru if language == "ru" else topic_en
+        if localized.casefold() == query.casefold():
+            return "seed_preserved"
+        return "heuristic_ai_alias" if _has_ai_router_alias(query) else "heuristic_ai_translation"
+
     core: list[tuple[str, str, str]] = []
-    if topic_ru:
+    if "ru" in expansion_languages and topic_ru:
         core.extend(
             [
                 (f"бесплатный {topic_ru}", "ru", "ru_free"),
@@ -88,7 +110,7 @@ def _candidate_terms(query: str) -> list[dict[str, Any]]:
                 (f"секретный апи {topic_ru}", "ru", "ru_secret_api"),
             ]
         )
-    if topic_en:
+    if "en" in expansion_languages and topic_en:
         core.extend(
             [
                 (f"free {topic_en}", "en", "en_free"),
@@ -98,17 +120,26 @@ def _candidate_terms(query: str) -> list[dict[str, Any]]:
                 (f"secret API {topic_en}", "en", "en_secret_api"),
             ]
         )
-    extra = [
-        (f"бесплатный доступ к {topic_ru}", "ru", "ru_free_access"),
-        (f"без ограничений {topic_ru}", "ru", "ru_without_limits"),
-        (f"free access to {topic_en}", "en", "en_free_access"),
-        (f"{topic_en} without limits", "en", "en_without_limits"),
-    ]
+    extra: list[tuple[str, str, str]] = []
+    if "ru" in expansion_languages and topic_ru:
+        extra.extend(
+            [
+                (f"бесплатный доступ к {topic_ru}", "ru", "ru_free_access"),
+                (f"без ограничений {topic_ru}", "ru", "ru_without_limits"),
+            ]
+        )
+    if "en" in expansion_languages and topic_en:
+        extra.extend(
+            [
+                (f"free access to {topic_en}", "en", "en_free_access"),
+                (f"{topic_en} without limits", "en", "en_without_limits"),
+            ]
+        )
 
     phrases: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    def add_phrase(text: str, language: str, reason: str) -> None:
+    def add_phrase(text: str, reason: str, provenance: str = "seed_preserved") -> None:
         value = text.strip()
         key = value.casefold()
         if value and key not in seen and len(value) <= MAX_EXPANSION_QUERY_LENGTH:
@@ -117,30 +148,24 @@ def _candidate_terms(query: str) -> list[dict[str, Any]]:
                 {
                     "text": value,
                     "kind": "phrase",
-                    "language": language,
+                    "language": _language(value),
                     "expansion_reason": reason,
-                    "topic_translation": (
-                        "heuristic_ai_alias"
-                        if value != query
-                        and (_AI_RU.search(query) or _AI_EN.search(query) or _has_ai_router_alias(query))
-                        else "seed_preserved"
-                    ),
+                    "topic_translation": provenance,
                 }
             )
 
-    add_phrase(query, source_language, "seed")
-    translated_seed = topic_en if source_language == "ru" else topic_ru if source_language == "en" else query
+    add_phrase(query, "seed")
+    target_language = "en" if source_language == "ru" else "ru"
+    translated_seed = (
+        (topic_en if source_language == "ru" else topic_ru)
+        if target_language in expansion_languages
+        else query
+    )
     if translated_seed.casefold() != query.strip().casefold():
-        translation_reason = (
-            "heuristic_ai_alias" if _has_ai_router_alias(query) else "heuristic_ai_translation"
-        )
-        add_phrase(
-            translated_seed,
-            "en" if source_language == "ru" else "ru",
-            translation_reason,
-        )
+        translation_provenance = topic_provenance(target_language)
+        add_phrase(translated_seed, translation_provenance, translation_provenance)
     for text, language, reason in core:
-        add_phrase(text, language, reason)
+        add_phrase(text, reason, topic_provenance(language))
 
     # Root hashtags are deliberately early so even the quick profile covers
     # both query modes. Remaining tags are derived from exact phrase variants.
@@ -177,11 +202,9 @@ def _candidate_terms(query: str) -> list[dict[str, Any]]:
             extra_phrase = {
                 "text": text,
                 "kind": "phrase",
-                "language": language,
+                "language": _language(text),
                 "expansion_reason": reason,
-                "topic_translation": (
-                    "heuristic_ai_alias" if _has_ai_router_alias(query) else "seed_preserved"
-                ),
+                "topic_translation": topic_provenance(language),
             }
             phrases.append(extra_phrase)
             ordered.append(extra_phrase)

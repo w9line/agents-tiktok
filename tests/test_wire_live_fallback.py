@@ -116,13 +116,14 @@ def test_robot_live_sample_keeps_browser_results_and_9_comments(conn):
     assert outcome.status == "partial"  # configured route has no literal hashtag handler
     assert outcome.stats.videos_inserted == 3
     assert outcome.stats.comments_inserted == 9
-    assert outcome.pages_fetched == 12
-    assert browser.calls == 12
+    # Eight English phrases; untranslated cross-language variants are omitted.
+    assert outcome.pages_fetched == 8
+    assert browser.calls == 8
     assert index.calls == 0
     report = job_report(conn, outcome.run_id)
     expansion = report["run"]["meta"]["query_expansion"]
     assert expansion["terms_completed"] == 14
-    assert sum(term["status"] == "unavailable" for term in expansion["terms"]) == 2
+    assert sum(term["status"] == "unavailable" for term in expansion["terms"]) == 6
     persisted = conn.execute("SELECT source_id, raw_json FROM video ORDER BY source_id").fetchall()
     assert [row["source_id"] for row in persisted] == ["1", "2", "3"]
     assert all(json.loads(row["raw_json"])["collector"]["library"] == "tokscrape" for row in persisted)
@@ -142,7 +143,7 @@ def test_403_is_distinct_from_empty_and_fails_over_to_index(conn):
         ),
         query="AI router",
     )
-    assert index.calls == 12
+    assert index.calls == 12  # English and mixed AI terms; unavailable tags aren't retried
     assert browser.calls == 12
     assert outcome.status == "partial"
     assert outcome.stats.videos_inserted == 2
