@@ -89,3 +89,17 @@ marked `partial` in the job and its failed-provider pages are included in run
 coverage. The explicit `--live` CLI route builds browser-first and public
 search-index-second adapters. Fixture, MCP and standalone discover routes are
 not globally switched.
+
+## D11 — Periodic searches are SQLite-backed collection schedules
+
+A saved search stores its query, profile, cadence, next due time and exact
+adapter provenance. Only one enabled schedule for a case-insensitive query,
+profile, source kind and interval is permitted. Scheduled occurrences use an
+atomic SQLite transaction and a unique occurrence key before entering the
+existing bounded worker queue; missed times coalesce rather than backfilling a
+burst. Limits are 50 saved searches, 60 seconds–30 days per interval, eight due
+dispatches per scheduler poll, and the worker's existing queue, concurrency and
+timeout bounds. Queue state and run history survive process restart. A queued
+job can resume on restart; a job already running at abrupt process loss is not
+reclaimed by the existing runner. Schedules only collect and report; no
+notifications, posts or other external actions are attached.

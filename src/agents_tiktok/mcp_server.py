@@ -32,6 +32,7 @@ from .provenance import (
     provenance_note,
 )
 from .repository import Repository
+from .schedules import MAX_HISTORY_LIMIT, MAX_INTERVAL_SECONDS, MAX_SAVED_SEARCHES, MIN_INTERVAL_SECONDS
 from .sources import SEARCH_PROFILES, SourceAdapter
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -115,6 +116,85 @@ def _tool_definitions(source: str = UNKNOWN) -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {"job_id": {"type": "integer", "minimum": 1}},
                 "required": ["job_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "create_scheduled_search",
+            "description": (
+                "Save a periodic search using the configured source adapter and bounded async worker. "
+                f"The first automatic run is interval_seconds later; interval is "
+                f"{MIN_INTERVAL_SECONDS} seconds "
+                f"to {MAX_INTERVAL_SECONDS} seconds and at most {MAX_SAVED_SEARCHES} saved searches exist. "
+                "Creation does not send messages or perform actions outside collection."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 500},
+                    "profile": {"type": "string", "enum": sorted(SEARCH_PROFILES), "default": "quick"},
+                    "interval_seconds": {
+                        "type": "integer",
+                        "minimum": MIN_INTERVAL_SECONDS,
+                        "maximum": MAX_INTERVAL_SECONDS,
+                    },
+                    "enabled": {"type": "boolean", "default": True},
+                },
+                "required": ["query", "interval_seconds"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "list_scheduled_searches",
+            "description": "List saved periodic searches, enabled state, interval and next run time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": MAX_SAVED_SEARCHES}},
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "toggle_scheduled_search",
+            "description": (
+                "Enable or pause one saved periodic search. Re-enabling schedules its next run "
+                "after one interval."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "search_id": {"type": "integer", "minimum": 1},
+                    "enabled": {"type": "boolean"},
+                },
+                "required": ["search_id", "enabled"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "run_scheduled_search",
+            "description": (
+                "Queue one immediate run of a saved search through the normal bounded worker; "
+                "does not change its cadence."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"search_id": {"type": "integer", "minimum": 1}},
+                "required": ["search_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "get_scheduled_search_history",
+            "description": (
+                "Read a saved search's bounded run journal and aggregate status report. "
+                "Each run links to its job_id, which can be passed to get_job_status or get_job_results."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "search_id": {"type": "integer", "minimum": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HISTORY_LIMIT, "default": 20},
+                },
+                "required": ["search_id"],
                 "additionalProperties": False,
             },
         },
@@ -264,7 +344,10 @@ class MCPServer:
                         "Tools operate on the local agents-tiktok corpus. "
                         "start_search enqueues background collection over the configured "
                         f"{self.provenance.kind} adapter ({self.provenance.strategy}); poll job status "
-                        "with get_job_status and read results with get_job_results. "
+                        "with get_job_status and read results with get_job_results. Saved periodic searches "
+                        "use the same adapter and bounded worker; history is available through "
+                        "get_scheduled_search_history. These tools only collect/report and do not send "
+                        "messages or perform external actions. "
                         + provenance_note(self.provenance.kind, self.provenance.strategy)
                     ),
                 },
@@ -335,6 +418,92 @@ class MCPServer:
             if self.repo.get_run(job_id) is None:
                 raise ValueError(f"job {job_id} not found")
             return _run_results(self.conn, job_id)
+
+        if name == "create_scheduled_search":
+            self._only_fields(args, {"query", "profile", "interval_seconds", "enabled"})
+            query = args.get("query")
+            profile = args.get("profile", "quick")
+            interval_seconds = args.get("interval_seconds")
+            enabled = args.get("enabled", True)
+            if not isinstance(query, str) or not query.strip():
+                raise ValueError("query must be a non-empty string")
+            if not isinstance(profile, str) or profile not in SEARCH_PROFILES:
+                raise ValueError(f"profile must be one of {sorted(SEARCH_PROFILES)}")
+            if isinstance(interval_seconds, bool) or not isinstance(interval_seconds, int):
+                raise ValueError("interval_seconds must be an integer")
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a boolean")
+            saved = self.runner.create_saved_search(
+                query=query,
+                profile=profile,
+                interval_seconds=interval_seconds,
+                enabled=enabled,
+            )
+            return {
+                "search": saved,
+                "source": self.provenance.kind,
+                "provenance": self.provenance.as_dict(),
+                "note": provenance_note(self.provenance.kind, self.provenance.strategy),
+                "limits": {
+                    "max_saved_searches": MAX_SAVED_SEARCHES,
+                    "min_interval_seconds": MIN_INTERVAL_SECONDS,
+                    "max_interval_seconds": MAX_INTERVAL_SECONDS,
+                    "max_concurrency": self.runner.max_concurrency,
+                    "max_queue": self.runner.max_queue,
+                },
+            }
+
+        if name == "list_scheduled_searches":
+            self._only_fields(args, {"limit"})
+            limit = args.get("limit", MAX_SAVED_SEARCHES)
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise ValueError("limit must be an integer")
+            return {
+                "scheduled_searches": self.runner.list_saved_searches(limit=limit),
+                "source": self.provenance.kind,
+                "note": provenance_note(self.provenance.kind, self.provenance.strategy),
+            }
+
+        if name == "toggle_scheduled_search":
+            self._only_fields(args, {"search_id", "enabled"})
+            search_id = self._positive_int(args, "search_id")
+            enabled = args.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a boolean")
+            return {
+                "search": self.runner.toggle_saved_search(search_id, enabled=enabled),
+                "source": self.provenance.kind,
+                "note": provenance_note(self.provenance.kind, self.provenance.strategy),
+            }
+
+        if name == "run_scheduled_search":
+            self._only_fields(args, {"search_id"})
+            search_id = self._positive_int(args, "search_id")
+            job = self.runner.run_saved_search(search_id)
+            return {
+                **job.as_dict(),
+                "search_id": search_id,
+                "execution": "background",
+                "source": self.provenance.kind,
+                "provenance": self.provenance.as_dict(),
+                "note": provenance_note(self.provenance.kind, self.provenance.strategy),
+                "limits": {
+                    "max_concurrency": self.runner.max_concurrency,
+                    "max_queue": self.runner.max_queue,
+                    "job_timeout_seconds": self.runner.job_timeout,
+                },
+            }
+
+        if name == "get_scheduled_search_history":
+            self._only_fields(args, {"search_id", "limit"})
+            search_id = self._positive_int(args, "search_id")
+            limit = args.get("limit", 20)
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise ValueError("limit must be an integer")
+            report = self.runner.saved_search_history(search_id, limit=limit)
+            if report is None:
+                raise ValueError(f"saved search {search_id} not found")
+            return report
 
         if name == "get_corpus":
             self._only_fields(args, {"query", "topic", "limit"})

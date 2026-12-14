@@ -30,6 +30,7 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Optional Tokscrape browser search and top-level comments | implemented; bounded live route with recorded errors/coverage |
 | Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; `--live` uses browser then search-index fallback |
 | MCP stdio tools: async start, job status/cancel/results, corpus, evidence | implemented + tested; explicit `--live` or `--fixture`; adapter-derived provenance |
+| Saved periodic searches with SQLite next-run state, deduplicated dispatch and run journal | implemented + tested; MCP create/list/toggle/run/history; adapter-bound |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
@@ -102,15 +103,33 @@ proxy or standard proxy environment.
 
 The MCP server implements JSON-RPC 2.0 over newline-delimited stdio and exposes
 `start_search`, `get_job_status`, `cancel_job`, `get_job_results`, `get_corpus`,
-and `get_evidence`. Start it explicitly with `mcp --live` for the bounded live
-browser/index fallback or `mcp --fixture <path>` for local fixture replay. The
-selected adapter determines the persisted run source and caveat; an unknown
-injected adapter is marked unknown, never silently as fixture. `start_search`
-returns a `job_id` immediately; poll status until terminal before relying on
-results. HTTP `POST /jobs` also enqueues work; `GET /jobs/<id>` reports
-lifecycle/status and `DELETE /jobs/<id>` requests cooperative cancellation.
-HTTP `serve --live` can use the same async runner with the bounded
-browser-first/index-fallback adapter.
+`get_evidence`, and saved-periodic-search tools (`create_scheduled_search`,
+`list_scheduled_searches`, `toggle_scheduled_search`, `run_scheduled_search`,
+`get_scheduled_search_history`). Schedules run through the same bounded async
+worker and configured `--live` or `--fixture` adapter; the source and adapter
+provenance are persisted with each schedule and run. The first automatic run is
+one interval after creation or re-enabling; minimum interval is 60 seconds,
+maximum interval is 30 days, and no more than 50 schedules may be stored. Only
+one active schedule for the same case-insensitive query, profile, source kind,
+and interval is allowed. At most eight due schedules are queued per scheduler
+poll, and the worker's existing concurrency, queue, submitter and job-timeout
+limits still apply. If the service was down across multiple intervals, the
+missed times coalesce into one run; queued jobs survive restart and the unique
+occurrence journal prevents duplicate enqueue. A hard-stop during a running job
+is not recovered by the existing worker. A schedule whose stored adapter
+provenance differs from the currently configured adapter is not dispatched.
+`run_scheduled_search` queues one immediate collection without changing cadence.
+`start_search` and `run_scheduled_search` return a `job_id` immediately; poll
+`get_job_status`, inspect data with `get_job_results`, and cancel through
+`cancel_job` if needed. These tools only collect and report; they do not post,
+message, or perform other external actions. Results remain bounded observations,
+not complete coverage. The run journal is retained indefinitely for now; no
+history-pruning policy is implemented.
+The selected adapter determines the persisted run source and caveat; an unknown
+injected adapter is marked unknown, never silently as fixture. HTTP `POST /jobs`
+also enqueues work; `GET /jobs/<id>` reports lifecycle/status and
+`DELETE /jobs/<id>` requests cooperative cancellation. HTTP `serve --live` can
+use the same async runner with the bounded browser-first/index-fallback adapter.
 
 ## Live browser collection
 

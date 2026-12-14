@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -38,6 +38,39 @@ CREATE TABLE IF NOT EXISTS collection_run (
 );
 
 CREATE INDEX IF NOT EXISTS idx_run_status ON collection_run(status, id);
+
+-- Saved searches are explicit schedules; only enabled rows are dispatched.
+CREATE TABLE IF NOT EXISTS periodic_search (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    query           TEXT NOT NULL,
+    profile         TEXT NOT NULL,
+    source_kind     TEXT NOT NULL DEFAULT 'unknown',
+    provenance_json TEXT NOT NULL DEFAULT '{}',
+    interval_seconds INTEGER NOT NULL CHECK (interval_seconds BETWEEN 60 AND 2592000),
+    enabled         INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    next_run_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_periodic_search_due
+    ON periodic_search(enabled, next_run_at, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_periodic_search_active_unique
+    ON periodic_search(lower(query), profile, source_kind, interval_seconds) WHERE enabled = 1;
+
+-- One row per dispatch; uniqueness protects against multiple scheduler threads
+-- or service restarts enqueuing the same scheduled occurrence twice.
+CREATE TABLE IF NOT EXISTS periodic_search_run (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    search_id   INTEGER NOT NULL REFERENCES periodic_search(id) ON DELETE CASCADE,
+    scheduled_for TEXT NOT NULL,
+    occurrence_key TEXT NOT NULL,
+    trigger     TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
+    run_id      INTEGER NOT NULL UNIQUE REFERENCES collection_run(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL,
+    UNIQUE (search_id, occurrence_key)
+);
+CREATE INDEX IF NOT EXISTS idx_periodic_search_run_history
+    ON periodic_search_run(search_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS video (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,

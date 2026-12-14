@@ -83,6 +83,11 @@ def test_mcp_stdio_enqueues_background_fixture_job(tmp_path: Path, fixture_path:
         "get_job_status",
         "cancel_job",
         "get_job_results",
+        "create_scheduled_search",
+        "list_scheduled_searches",
+        "toggle_scheduled_search",
+        "run_scheduled_search",
+        "get_scheduled_search_history",
         "get_corpus",
         "get_evidence",
     }

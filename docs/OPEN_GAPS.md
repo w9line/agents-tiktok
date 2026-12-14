@@ -51,8 +51,14 @@ Ordered by what blocks the most value.
    at 120 nodes; it must not imply inferred semantic links. Current checks are
    fixture/API proxy tests, not browser end-to-end testing or live-data
    validation. Verify evidence drill-down and graph behavior in a real browser.
-9. **Schedules / daily reports.** `collection_run` already records timing and
-   status, so scheduling can be added without schema change.
+9. **Daily reports.** Saved periodic searches and a bounded MCP run-history
+   report are implemented. The service stores schedules and next-run times in
+   SQLite, coalesces missed intervals into one run after downtime, and links
+   each occurrence to its collection run. Only the exact stored adapter
+   provenance is allowed to dispatch; a differing adapter leaves the schedule
+   pending and reports a mismatch. Automatic reports/notifications outside the
+   MCP read tools are not implemented. Run-journal retention/pruning is also
+   not implemented, so long-lived deployments should monitor SQLite file size.
 10. **Docker deployment.** Local runtime/test images built successfully; the
    container suite passed in network-isolated containers. The image remains
    fixture-backed. No service has been deployed to or started on target host
