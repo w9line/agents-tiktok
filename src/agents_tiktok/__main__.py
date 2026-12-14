@@ -11,6 +11,7 @@ from pathlib import Path
 from .api import serve
 from .db import connect, init_db
 from .discovery import BACKEND_FACTORIES, IndexDiscoveryAdapter, build_discovery_router
+from .hashtag import TikTokHashtagAdapter
 from .jobs import job_report, run_job
 from .mcp_server import serve_stdio
 from .provenance import LIVE, CollectionAdapter, fixture_adapter, live_adapter
@@ -116,6 +117,22 @@ def cmd_collect_video(args: argparse.Namespace) -> int:
         max_reply_pages_per_thread=args.max_reply_pages_per_thread,
     )
     outcome = run_job(conn, adapter, query=args.video_id, profile=args.profile)
+    print(json.dumps(outcome.as_dict(), indent=2, ensure_ascii=False))
+    return 0 if outcome.status in ("succeeded", "partial") else 1
+
+
+def cmd_collect_hashtag(args: argparse.Namespace) -> int:
+    """Explicitly opted-in, bounded native hashtag collection."""
+    adapter = TikTokHashtagAdapter(
+        proxy=args.proxy or None,
+        chromium_path=args.chromium or None,
+        profile_dir=args.profile_dir or None,
+        max_videos=args.videos,
+        max_pages=args.pages,
+        timeout=args.timeout,
+    )
+    conn = _open(args.db)
+    outcome = run_job(conn, adapter, query=args.hashtag, profile="quick")
     print(json.dumps(outcome.as_dict(), indent=2, ensure_ascii=False))
     return 0 if outcome.status in ("succeeded", "partial") else 1
 
@@ -235,6 +252,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--proxy", default=os.environ.get("TIKTOK_PROXY_URL"), help="HTTP(S) proxy (or TIKTOK_PROXY_URL)"
     )
     s.set_defaults(func=cmd_collect_video)
+
+    s = sub.add_parser(
+        "collect-hashtag",
+        help="collect a bounded native TikTok hashtag feed (visible browser/Xvfb required)",
+    )
+    s.add_argument("hashtag", help="one hashtag name, with optional leading #")
+    s.add_argument("--live", action="store_true", required=True, help="explicit opt-in to live TikTok access")
+    s.add_argument("--videos", type=int, default=10, help="maximum videos to retain (1-100; default: 10)")
+    s.add_argument("--pages", type=int, default=2, help="maximum native item-list pages (1-5; default: 2)")
+    s.add_argument("--timeout", type=float, default=35.0, help="overall timeout in seconds (1-60)")
+    s.add_argument(
+        "--proxy",
+        default=os.environ.get("TIKTOK_PROXY") or os.environ.get("TIKTOK_PROXY_URL"),
+        help="optional VPN/browser proxy (or TIKTOK_PROXY / TIKTOK_PROXY_URL)",
+    )
+    s.add_argument(
+        "--chromium",
+        default=os.environ.get("TIKTOK_CHROMIUM_PATH"),
+        help="optional host Chromium executable path",
+    )
+    s.add_argument(
+        "--profile-dir",
+        default=os.environ.get("TIKTOK_PROFILE_DIR"),
+        help="optional isolated profile (may contain cookies; do not share it)",
+    )
+    s.set_defaults(func=cmd_collect_hashtag)
 
     s = sub.add_parser("discover", help="discover TikTok videos through public search indexes")
     s.add_argument("query")
