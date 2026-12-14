@@ -596,7 +596,10 @@ class TikTokCommentBackfill:
                     cursor = int(state["cursor"])
 
                 remaining_total = self.limits.max_total_comments - int(state["accepted_total"])
-                count = min(self.limits.page_size, remaining_total) if remaining_total > 0 else 0
+                remaining_video = self.limits.max_comments_per_video - int(
+                    state.get("video_accepted", {}).get(video_id, 0)
+                )
+                count = min(self.limits.page_size, remaining_total, remaining_video)
                 if count <= 0:
                     stop("max_total_comments", status)
                     break
@@ -681,7 +684,7 @@ class TikTokCommentBackfill:
                 video_accepted = state.setdefault("video_accepted", {})
                 video_remaining = self.limits.max_comments_per_video - int(video_accepted.get(video_id, 0))
                 total_remaining = self.limits.max_total_comments - int(state["accepted_total"])
-                page_accept_limit = max(0, min(video_remaining, total_remaining))
+                page_accept_limit = max(0, min(video_remaining, total_remaining, count))
                 for raw in raw_comments:
                     if not isinstance(raw, dict):
                         continue

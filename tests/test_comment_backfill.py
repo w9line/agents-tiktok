@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import sqlite3
 import urllib.error
 
 import pytest
@@ -749,6 +750,29 @@ def test_cli_requires_explicit_live_flag():
         build_parser().parse_args(["comment-backfill"])
     args = build_parser().parse_args(["comment-backfill", "--live"])
     assert args.live is True
+
+
+def test_overfilled_page_is_capped_before_bulk_lookup_exceeds_sqlite_variable_limit(
+    conn, tmp_path
+):
+    _seed_video(conn, VIDEO_ID)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 21)
+    comments = [_comment(f"overfilled-{index}") for index in range(25)]
+    client = FakePages({(VIDEO_ID, 0): {"comments": comments, "cursor": 20, "has_more": 0}})
+
+    report = TikTokCommentBackfill(
+        conn,
+        client,
+        limits=_limits(page_size=20),
+        checkpoint_path=tmp_path / "overfilled-page.json",
+        sleep=lambda _seconds: None,
+    ).run()
+
+    assert report.status == "succeeded"
+    assert client.calls == [(VIDEO_ID, 0, 20)]
+    assert report.comments_accepted == 20
+    assert conn.execute("SELECT COUNT(*) FROM comment").fetchone()[0] == 20
+    assert conn.execute("SELECT COUNT(*) FROM evidence WHERE object_type='comment'").fetchone()[0] == 20
 
 
 def test_page_ingestion_batches_new_comments_and_preserves_existing_upserts(
