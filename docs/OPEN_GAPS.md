@@ -36,13 +36,14 @@ Ordered by what blocks the most value.
    assumed.
 7. **Async MCP / job execution.** Async MCP and HTTP execution, persisted
    status/results, cancellation, bounded queue/concurrency and timeouts are
-   implemented. MCP and fixture HTTP modes remain fixture-backed; HTTP `serve
-   --live` can pass the configured live browser/index-fallback adapter to the
-   same worker pool. The pool is process-local, not a distributed queue; queued
-   rows are picked up when the service starts, but a worker lost mid-run is not
-   automatically resumed. A timed-out call may keep its bounded worker slot
-   occupied until the adapter returns. Live comment collection is also available
-   for a known video ID through the separate bounded CLI.
+   implemented. MCP and HTTP jobs record selected adapter provenance; MCP has
+   explicit live/fixture modes, while fixture HTTP mode remains fixture-backed.
+   HTTP `serve --live` and MCP `mcp --live` use the configured live
+   browser/index-fallback adapter. The pool is process-local, not a distributed
+   queue; queued rows are picked up when the service starts, but a worker lost
+   mid-run is not automatically resumed. A timed-out call may keep its bounded
+   worker slot occupied until the adapter returns. Live comment collection is
+   also available for a known video ID through the separate bounded CLI.
 8. **UI evidence and browser verification.** The UI and explicit evidence
    graph are implemented. The graph only presents stored API relationships
    (run/result membership, parent comments, returned citations), and is capped

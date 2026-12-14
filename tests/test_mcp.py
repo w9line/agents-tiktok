@@ -8,7 +8,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from agents_tiktok.async_runner import JobRunner
 from agents_tiktok.db import connect, init_db
+from agents_tiktok.mcp_server import MCPServer
+from agents_tiktok.models import CollectionBatch, VideoRecord, VideoWithComments
+from agents_tiktok.provenance import FIXTURE, LIVE, CollectionAdapter
 from agents_tiktok.repository import Repository
 
 
@@ -90,7 +94,10 @@ def test_mcp_stdio_enqueues_background_fixture_job(tmp_path: Path, fixture_path:
     assert started["job_id"] == 1
     assert started["status"] == "queued"
     assert started["execution"] == "background"
+    assert started["source"] == "fixture"
+    assert started["provenance"]["kind"] == "fixture"
     assert "not from live TikTok" in started["note"]
+    assert "live provenance" not in started["note"].lower()
     assert "run" not in started
 
     assert by_id[4]["isError"] is True
@@ -102,7 +109,10 @@ def test_mcp_stdio_enqueues_background_fixture_job(tmp_path: Path, fixture_path:
         run = Repository(conn).get_run(1)
         assert run is not None
         assert run["query"] == "delivery app"
+        assert run["source"] == "fixture"
         assert run["meta"]["execution"] == "background"
+        assert run["meta"]["provenance"]["kind"] == "fixture"
+        assert "not from live TikTok" in run["meta"]["adapter_note"]
     finally:
         conn.close()
 
@@ -118,5 +128,191 @@ def test_mcp_requires_explicit_fixture(tmp_path: Path):
         check=False,
     )
     assert completed.returncode == 2
-    assert "no live TikTok collector" in completed.stderr
+    assert "choose --live or --fixture" in completed.stderr
+    assert "no live TikTok collector" not in completed.stderr
     assert completed.stdout == ""
+
+
+class FakeLiveAdapter:
+    """Test adapter declares the live provenance contract; it makes no network calls."""
+
+    name = "fake-live-backend"
+    provenance_kind = LIVE
+    provenance_strategy = "test-fake-backend"
+
+    def __init__(self):
+        self.queries: list[str] = []
+
+    def search(self, query: str, profile: str):
+        self.queries.append(query)
+        video = VideoWithComments(
+            video=VideoRecord(
+                source="tiktok",
+                source_id="fake-1",
+                url="https://www.tiktok.com/@fake/video/1",
+                description="Test-only record; no TikTok request was made.",
+            ),
+            comments=(),
+        )
+        return [CollectionBatch(videos=(video,), pages_fetched=1, meta={"backend": "fake"})]
+
+
+def test_mcp_live_provenance_with_fake_backend_is_not_live_verification(tmp_path: Path):
+    """Fake adapter checks label flow only; it does not verify live TikTok access."""
+    db_path = tmp_path / "mcp-fake-live.sqlite3"
+    conn = connect(db_path)
+    init_db(conn)
+    created: list[FakeLiveAdapter] = []
+
+    def factory():
+        adapter = FakeLiveAdapter()
+        created.append(adapter)
+        return adapter
+
+    collection_adapter = CollectionAdapter(
+        kind=LIVE,
+        factory=factory,
+        description="test-only fake adapter",
+    )
+    runner = JobRunner(
+        str(db_path),
+        factory,
+        adapter=collection_adapter,
+        max_concurrency=1,
+        job_timeout=3,
+    )
+    server = MCPServer(conn, collection_adapter, runner)
+    try:
+        initialized = server.handle(_request(1, "initialize", {"protocolVersion": "2025-06-18"}))
+        instructions = initialized["result"]["instructions"]
+        assert "live" in instructions.lower()
+        assert "fixture-backed work" not in instructions
+        assert "not a completeness claim" in instructions
+
+        tools = server.handle(_request(2, "tools/list"))["result"]["tools"]
+        start_description = next(tool["description"] for tool in tools if tool["name"] == "start_search")
+        assert "live TikTok collection" in start_description
+        assert "local JSON fixture" not in start_description
+
+        accepted = server.handle(_call(3, "start_search", {"query": "fake live flow"}))
+        started = accepted["result"]["structuredContent"]
+        assert started["source"] == LIVE
+        assert started["provenance"]["kind"] == LIVE
+        assert started["provenance"]["strategy"] == "test-fake-backend"
+        assert "fixture-backed" not in started["note"]
+        assert "not from live TikTok" not in started["note"]
+
+        job_id = started["job_id"]
+        assert runner.wait_idle(timeout=3)
+        status = server.handle(_call(4, "get_job_status", {"job_id": job_id}))
+        report = status["result"]["structuredContent"]
+        assert report["run"]["source"] == LIVE
+        assert report["run"]["meta"]["provenance"]["kind"] == LIVE
+        assert report["job"]["source"] == LIVE
+        assert "not from live TikTok" not in report["job"]["note"]
+        assert "not a completeness claim" in report["job"]["note"]
+
+        results = server.handle(_call(5, "get_job_results", {"job_id": job_id}))
+        assert results["result"]["structuredContent"]["videos"][0]["source_id"] == "fake-1"
+        assert any(adapter.queries == ["fake live flow"] for adapter in created)
+    finally:
+        server.close()
+        conn.close()
+
+
+def test_mcp_live_factory_rejects_fixture_source_override(tmp_path: Path):
+    """A live adapter cannot be queued under fixture provenance."""
+    db_path = tmp_path / "mcp-conflict.sqlite3"
+    conn = connect(db_path)
+    init_db(conn)
+    adapter = FakeLiveAdapter()
+    entry = CollectionAdapter(kind=LIVE, factory=lambda: adapter, description="fake for test")
+    runner = JobRunner(str(db_path), lambda: adapter, adapter=entry, max_concurrency=1)
+    try:
+        import pytest
+
+        with pytest.raises(ValueError, match="contradicts"):
+            runner.enqueue(query="should reject", source=FIXTURE)
+    finally:
+        runner.shutdown()
+        conn.close()
+
+
+def test_mcp_cli_live_flags_and_browser_configuration(tmp_path: Path, monkeypatch):
+    """CLI option wiring only; patched backend does not verify live TikTok access."""
+    from agents_tiktok import __main__ as cli
+    from agents_tiktok import discovery
+
+    captured: dict = {}
+    fake = FakeLiveAdapter()
+
+    def fake_builder(**kwargs):
+        captured["builder"] = kwargs
+        return fake
+
+    def fake_serve(conn, adapter):
+        captured["adapter"] = adapter
+
+    monkeypatch.setattr(discovery, "build_discovery_router", fake_builder)
+    monkeypatch.setattr(cli, "serve_stdio", fake_serve)
+    args = cli.build_parser().parse_args(
+        [
+            "--db",
+            str(tmp_path / "mcp-live-cli.sqlite3"),
+            "mcp",
+            "--live",
+            "--proxy",
+            "http://proxy.test:3128",
+            "--chromium",
+            "/opt/chromium",
+            "--profile-dir",
+            "/tmp/anonymous-profile",
+            "--videos",
+            "7",
+            "--comments",
+            "11",
+        ]
+    )
+    assert cli.cmd_mcp(args) == 0
+    assert captured["builder"] == {
+        "browser": True,
+        "index": True,
+        "proxy": "http://proxy.test:3128",
+        "chromium_path": "/opt/chromium",
+        "profile_dir": "/tmp/anonymous-profile",
+        "max_videos": 7,
+        "max_comments_per_video": 11,
+    }
+    assert captured["adapter"].kind == LIVE
+
+
+def test_undeclared_mcp_adapter_is_not_silently_marked_fixture(tmp_path: Path):
+    """Legacy injected factories keep working but unknown provenance stays explicit."""
+
+    class UndeclaredAdapter:
+        name = "custom-collector"
+
+        def search(self, query: str, profile: str):
+            return []
+
+    db_path = tmp_path / "mcp-unknown.sqlite3"
+    conn = connect(db_path)
+    init_db(conn)
+    runner = JobRunner(str(db_path), UndeclaredAdapter, max_concurrency=1, job_timeout=3)
+    server = MCPServer(conn, UndeclaredAdapter, runner)
+    try:
+        accepted = server.handle(_call(1, "start_search", {"query": "unknown source"}))
+        started = accepted["result"]["structuredContent"]
+        assert started["source"] == "unknown"
+        assert started["provenance"]["kind"] == "unknown"
+        assert "Provenance not declared" in started["note"]
+        assert "Fixture-backed" not in started["note"]
+        assert runner.wait_idle(timeout=3)
+        status = server.handle(_call(2, "get_job_status", {"job_id": started["job_id"]}))
+        report = status["result"]["structuredContent"]
+        assert report["run"]["source"] == "unknown"
+        assert report["run"]["meta"]["provenance"]["kind"] == "unknown"
+        assert "not from live TikTok" not in report["job"]["note"]
+    finally:
+        server.close()
+        conn.close()

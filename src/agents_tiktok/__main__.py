@@ -13,6 +13,7 @@ from .db import connect, init_db
 from .discovery import BACKEND_FACTORIES, IndexDiscoveryAdapter, build_discovery_router
 from .jobs import job_report, run_job
 from .mcp_server import serve_stdio
+from .provenance import LIVE, CollectionAdapter, fixture_adapter, live_adapter
 from .repository import Repository
 from .sources import FixtureTransport, TikTokAdapter, TikTokCommentClient, TikTokCommentsAdapter
 
@@ -27,19 +28,37 @@ def _open(path: str):
     return conn
 
 
+def _live_options(args):
+    """Browser/index options shared by every live-capable surface."""
+    return {
+        "proxy": args.proxy,
+        "chromium_path": args.chromium,
+        "profile_dir": args.profile_dir,
+        "max_videos": args.videos,
+        "max_comments_per_video": args.comments,
+    }
+
+
 def _adapter(args):
     if args.live:
-        return build_discovery_router(
-            browser=True,
-            index=True,
-            proxy=args.proxy,
-            chromium_path=args.chromium,
-            profile_dir=args.profile_dir,
-            max_videos=args.videos,
-            max_comments_per_video=args.comments,
-        )
+        return build_discovery_router(browser=True, index=True, **_live_options(args))
     if args.fixture:
         return TikTokAdapter(FixtureTransport(args.fixture))
+    return None
+
+
+def _collection_adapter(args) -> CollectionAdapter | None:
+    """Provenance-bound adapter for the shared ``--live`` / ``--fixture`` choice.
+
+    The live entry rebuilds its router per job: one Chromium profile is shared,
+    so a stale router (and its retry state) must not leak between background
+    jobs. Provenance is declared here and re-verified when the adapter is built.
+    """
+    if args.live:
+        options = _live_options(args)
+        return live_adapter(description="mcp:live browser+index", **options)
+    if args.fixture:
+        return fixture_adapter(args.fixture)
     return None
 
 
@@ -141,7 +160,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         verbose=args.verbose,
-        source="live" if args.live else "fixture",
+        source=LIVE if args.live else "fixture",
         # A browser-backed adapter instance is shared by the factory; serialize
         # live jobs rather than invoking it concurrently from multiple workers.
         max_concurrency=1 if args.live else 2,
@@ -159,13 +178,28 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
-    if not args.fixture:
-        print("error: --fixture is required; no live TikTok collector exists.", file=sys.stderr)
+    try:
+        adapter = _collection_adapter(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if adapter is None:
+        print(
+            "error: choose --live or --fixture for the MCP collection source.\n"
+            '       Live collection requires the optional dependencies: pip install ".[live]".',
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        adapter.provenance()
+    except (TypeError, ValueError) as exc:
+        # A selected live route that cannot be built is a configuration error,
+        # reported before the protocol starts rather than as a fixture fallback.
+        print(f"error: cannot configure the {adapter.kind} MCP source: {exc}", file=sys.stderr)
         return 2
     conn = _open(args.db)
-    adapter = TikTokAdapter(FixtureTransport(args.fixture))
     try:
-        serve_stdio(conn, lambda: adapter)
+        serve_stdio(conn, adapter)
     finally:
         conn.close()
     return 0
@@ -225,8 +259,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(func=cmd_serve)
 
-    s = sub.add_parser("mcp", help="run the MCP stdio server (fixture-backed)")
-    s.add_argument("--fixture", help="path to a local JSON fixture payload (required; no live collector)")
+    s = sub.add_parser("mcp", help="run the MCP stdio server over a live or fixture source")
+    _source_arguments(s)
     s.set_defaults(func=cmd_mcp)
     return p
 

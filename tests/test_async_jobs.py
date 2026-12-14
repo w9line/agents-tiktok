@@ -18,12 +18,15 @@ from agents_tiktok.discovery import build_discovery_router
 from agents_tiktok.jobs import run_job
 from agents_tiktok.mcp_server import MCPServer
 from agents_tiktok.models import CollectionBatch, VideoRecord, VideoWithComments
+from agents_tiktok.provenance import FIXTURE, LIVE
 from agents_tiktok.repository import Repository
 from agents_tiktok.sources import FixtureTransport, TikTokAdapter
 
 
 class PausingAdapter:
     name = "tiktok"
+    provenance_kind = FIXTURE
+    provenance_strategy = "test_fixture_transport"
 
     def __init__(self, fixture: Path, started: threading.Event, release: threading.Event):
         self.delegate = TikTokAdapter(FixtureTransport(fixture))
@@ -40,6 +43,8 @@ class PausingAdapter:
 
 class ErrorAdapter:
     name = "tiktok"
+    provenance_kind = FIXTURE
+    provenance_strategy = "test_fixture_transport"
 
     def search(self, query: str, profile: str):
         raise RuntimeError("fixture transport exploded")
@@ -294,12 +299,16 @@ def test_http_job_endpoint_returns_early_and_cancels_running_job(tmp_path, fixtu
 def test_http_async_live_fallback_keeps_partial_provenance(tmp_path):
     class BlockedBrowser:
         name = "tiktok"
+        provenance_kind = LIVE
+        provenance_strategy = "browser"
 
         def search(self, query, profile):
             raise TikTokSearchBlocked("TikTok search HTTP 403", status=403, pages_observed=lambda: 0)
 
     class IndexFixture:
         name = "tiktok_index"
+        provenance_kind = LIVE
+        provenance_strategy = "index"
 
         def search(self, query, profile):
             video = VideoWithComments(
