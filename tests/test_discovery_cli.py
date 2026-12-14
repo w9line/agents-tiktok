@@ -4,6 +4,15 @@ from types import SimpleNamespace
 from agents_tiktok.__main__ import main
 
 
+def test_discover_cli_accepts_brave_backend():
+    from agents_tiktok.__main__ import build_parser
+
+    args = build_parser().parse_args(["discover", "AI router", "--backend", "brave"])
+
+    assert args.query == "AI router"
+    assert args.backend == ["brave"]
+
+
 def test_discover_cli_reports_partial_results_and_selected_backend(monkeypatch, capsys):
     seen = {}
 

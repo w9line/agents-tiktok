@@ -26,7 +26,7 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Evidence rows with source URL, quote, locator, capture time | implemented + tested |
 | Bounded job profiles (quick / wide / very_deep) and HTTP API | implemented + tested; requests enqueue background jobs |
 | Bounded live comment/reply collection for a supplied video ID | implemented; unofficial endpoints, incomplete coverage is possible |
-| Search-index video discovery (Bing, DuckDuckGo) | implemented; bounded; challenges/errors are unavailable, never success |
+| Search-index video discovery (Bing, DuckDuckGo, Brave) | implemented; bounded; challenges/errors are unavailable, never success |
 | Optional Tokscrape browser search and top-level comments | implemented; bounded live route with recorded errors/coverage |
 | Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; `--live` uses browser then search-index fallback |
 | MCP stdio tools: async start, job status/cancel/results, corpus, evidence | implemented + tested; explicit `--live` or `--fixture`; adapter-derived provenance |
@@ -36,11 +36,12 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
 
 `DiscoveryAdapterRouter` wraps source adapters: for the standard `--live` CLI
-route it tries the live browser first and then the Bing/DuckDuckGo search index
+route it tries the live browser first and then the Bing/DuckDuckGo/Brave search-index
 adapter if the browser is refused or returns an unusable response. It records
-bounded retry/fallback attempts and page counts. A successful search-index
-fallback is marked `partial` and retains its own index source and raw title /
-snippet; it does not invent comments or replace failed browser data. Fixture
+bounded retry/fallback attempts and page counts. Any indexed video hits are marked
+`partial`, even when every index request succeeds, because search results may be
+stale or incomplete and the video pages are not checked. The route retains its
+own index source and raw title/snippet; it does not invent comments or replace failed browser data. Fixture
 jobs, MCP, and the standalone `discover` command remain separate.
 
 ## Quick start
@@ -70,9 +71,10 @@ uv pip install -e '.[dev]' --python .venv/bin/python
 .venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 status 2
 
 # discover indexed TikTok video URLs (not native TikTok search or completeness)
-.venv/bin/python -m agents_tiktok discover "delivery app" --backend bing --limit 10
+# Any returned index hits are reported as partial and remain unverified.
+.venv/bin/python -m agents_tiktok discover "AI router" --backend brave --limit 5 --timeout 12
 .venv/bin/python -m agents_tiktok discover "delivery app" \
-    --backend bing --backend duckduckgo --limit 10 --timeout 12
+    --backend bing --backend duckduckgo --backend brave --limit 10 --timeout 12
 
 # serve the fixture-backed API (or replace --fixture with --live)
 .venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 serve \

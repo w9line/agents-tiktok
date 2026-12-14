@@ -177,6 +177,7 @@ class DiscoveryAdapterRouter:
                 returned_errors = [error for batch in validated for error in batch.errors]
                 if not videos_found and returned_errors:
                     message = "; ".join(returned_errors[:5])
+                    retryable = not _has_rate_limited_search_backend(validated)
                     attempts.append(
                         {
                             "adapter": adapter.name,
@@ -185,11 +186,11 @@ class DiscoveryAdapterRouter:
                             "error": _bounded(message),
                             "errors": [_bounded(error) for error in returned_errors[:20]],
                             "errors_truncated": len(returned_errors) > 20,
-                            "retryable": True,
+                            "retryable": retryable,
                             "pages_fetched": attempt_pages,
                         }
                     )
-                    if attempt_number <= self.max_retries_per_adapter:
+                    if retryable and attempt_number <= self.max_retries_per_adapter:
                         self._pause_before_retry(attempt_number)
                         continue
                     break
@@ -295,6 +296,20 @@ def _observed_pages(exc: Exception) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return 0
     return min(value, MAX_OBSERVED_PAGES)
+
+
+def _has_rate_limited_search_backend(batches: Sequence[CollectionBatch]) -> bool:
+    """A 429 is a provider instruction to stop, not a transient retry signal."""
+    for batch in batches:
+        discovery = batch.meta.get("discovery")
+        if not isinstance(discovery, dict):
+            continue
+        backends = discovery.get("backends")
+        if isinstance(backends, list) and any(
+            isinstance(backend, dict) and backend.get("reason") == "rate_limited" for backend in backends
+        ):
+            return True
+    return False
 
 
 def _safe_message(message: str) -> str:

@@ -7,8 +7,10 @@ import pytest
 
 from agents_tiktok.discovery import (
     BACKEND_FACTORIES,
+    DEFAULT_BACKENDS,
     BackendReport,
     BingBackend,
+    BraveBackend,
     DuckDuckGoBackend,
     FetchResponse,
     IndexDiscoveryAdapter,
@@ -21,6 +23,51 @@ BING_RESULT = b"""
 <a href="https://www.tiktok.com/@creator/video/1234567890123456789?lang=en">A TikTok clip</a>
 </h2></li></ol>
 """
+
+BRAVE_RESULT_HTML = (
+    '<script>title:"AI router review",'
+    'url:"https://www.tiktok.com/@creator/video/1234567890123456789",'
+    'full_title:void 0,description:"A router for agents",'
+    'original:"https://www.tiktok.com/@creator/video/1234567890123456789?lang=en"</script>'
+).encode()
+
+
+def test_brave_backend_parses_only_canonical_public_tiktok_video_results():
+    seen = {}
+
+    def fetch(request, timeout):
+        seen["url"] = request.full_url
+        seen["timeout"] = timeout
+        return FetchResponse(200, BRAVE_RESULT_HTML)
+
+    result = BraveBackend(fetcher=fetch).search("AI router", limit=3, timeout=4)
+
+    params = parse_qs(urlsplit(seen["url"]).query)
+    assert "site:tiktok.com" in params["q"][0]
+    assert "AI router" in params["q"][0]
+    assert params["source"] == ["web"]
+    assert seen["timeout"] == 4
+    assert result.status == "ok"
+    assert result.result_count == 1
+    assert result.results[0].url == "https://www.tiktok.com/@creator/video/1234567890123456789"
+    assert result.results[0].title == "AI router review"
+    assert result.results[0].snippet == "A router for agents"
+
+
+def test_brave_backend_reports_429_as_rate_limited_without_results():
+    result = BraveBackend(fetcher=lambda request, timeout: FetchResponse(429, b"rate limited")).search(
+        "AI router", limit=5, timeout=4
+    )
+
+    assert result.status == "unavailable"
+    assert result.http_status == 429
+    assert result.reason == "rate_limited"
+    assert result.results == ()
+
+
+def test_brave_is_registered_and_included_in_default_index_discovery():
+    assert "brave" in BACKEND_FACTORIES
+    assert DEFAULT_BACKENDS == ("bing", "duckduckgo", "brave")
 
 
 def test_bing_backend_extracts_canonical_tiktok_video_and_scopes_query():
@@ -111,7 +158,7 @@ def test_index_adapter_deduplicates_urls_and_retains_all_backend_provenance():
 
     report = adapter.discover("coffee")
 
-    assert report.status == "ok"
+    assert report.status == "partial"
     assert report.result_count == 1
     assert report.results[0].url == "https://www.tiktok.com/@a/video/100"
     assert report.results[0].backends == ("first", "second")
@@ -184,10 +231,12 @@ def test_search_profile_returns_one_batch_and_caps_result_limit():
     assert len(batch.videos) == 1
     assert batch.videos[0].video.source_id == "1234567890123456789"
     assert batch.videos[0].video.raw["index_discovery"]["backends"] == ["one"]
-    assert batch.meta["discovery"]["status"] == "ok"
+    assert batch.meta["discovery"]["status"] == "partial"
     assert batch.meta["profile"] == "quick"
     assert batch.pages_fetched == 1
-    assert batch.errors == ()
+    assert batch.errors == (
+        "search-index results are partial: they may be stale or incomplete; video pages were not verified",
+    )
 
 
 def test_source_adapter_profile_honors_configured_limit():

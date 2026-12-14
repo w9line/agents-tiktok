@@ -8,8 +8,11 @@ from agents_tiktok.db import connect, init_db
 from agents_tiktok.discovery import (
     MAX_ADAPTERS,
     MAX_RETRIES_PER_ADAPTER,
+    BraveBackend,
     DiscoveryAdapterRouter,
     DiscoveryError,
+    FetchResponse,
+    IndexDiscoveryAdapter,
 )
 from agents_tiktok.jobs import job_report, run_job
 from agents_tiktok.models import CollectionBatch, VideoRecord, VideoWithComments
@@ -73,6 +76,59 @@ def test_retries_then_falls_back_and_persists_trace_and_progress(conn):
 
 def _raise_connection() -> list[CollectionBatch]:
     raise ConnectionError("provider connection failed")
+
+
+def test_search_index_results_are_partial_in_persisted_job_provenance(conn):
+    class Indexed:
+        name = "brave"
+
+        def search(self, query, limit, timeout):
+            from agents_tiktok.discovery import BackendReport, SearchHit
+
+            return BackendReport(
+                backend=self.name,
+                status="ok",
+                requested_limit=limit,
+                results=(SearchHit("https://www.tiktok.com/@a/video/100", "indexed title"),),
+                http_status=200,
+            )
+
+    adapter = IndexDiscoveryAdapter([Indexed()], limit=3)
+    outcome = run_job(conn, adapter, query="AI router")
+
+    assert outcome.status == "partial"
+    report = job_report(conn, outcome.run_id)
+    assert report is not None
+    assert report["run"]["meta"]["discovery_reports"][0]["status"] == "partial"
+    assert any("search-index results are partial" in error for error in report["run"]["meta"]["batch_errors"])
+    indexed = report["run"]["meta"]["batch_meta"][0]["discovery"]["results"][0]
+    assert indexed["backends"] == ["brave"]
+    assert indexed["url"] == "https://www.tiktok.com/@a/video/100"
+
+
+def test_brave_rate_limit_is_not_retried_and_fails_over_once():
+    calls = 0
+
+    def rate_limited(request, timeout):
+        nonlocal calls
+        calls += 1
+        return FetchResponse(429, b"rate limited")
+
+    index = IndexDiscoveryAdapter([BraveBackend(fetcher=rate_limited)], limit=2)
+    fallback = StubAdapter("fallback", lambda _query, _profile: [_batch(videos=1)])
+    sleeps: list[float] = []
+    router = DiscoveryAdapterRouter(
+        [index, fallback], max_retries_per_adapter=3, retry_delay_seconds=1, sleep=sleeps.append
+    )
+
+    (batch,) = router.search("AI router", "quick")
+
+    assert calls == 1
+    assert sleeps == []
+    trace = batch.meta["discovery_router"]
+    assert trace["attempts"][0]["retryable"] is False
+    assert trace["selected_adapter"] == "fallback"
+    assert trace["fallback_used"] is True
 
 
 def test_transient_retry_can_recover_without_using_fallback():

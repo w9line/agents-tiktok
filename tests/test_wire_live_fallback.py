@@ -308,11 +308,11 @@ def test_index_adapter_mock_route_shape_matches_production():
     router = DiscoveryAdapterRouter([_BrowserStub(blocked=True), adapter], retry_delay_seconds=0)
     batches = router.search("AI router", "quick")
 
-    assert batches[0].meta["discovery"]["status"] == "ok"
+    assert batches[0].meta["discovery"]["status"] == "partial"
     assert batches[0].meta["discovery_router"]["selected_adapter"] == "tiktok_index"
     assert len(batches[0].videos) == 2
     json.dumps(batches[0].meta, default=str)  # trace is JSON-serialisable
-    assert batches[0].errors and "fallback used" in batches[0].errors[0]
+    assert any("fallback used" in error for error in batches[0].errors)
 
 
 def test_observed_pages_probe_is_bounded_and_defensive():

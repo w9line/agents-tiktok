@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import binascii
 import html
+import json
 import math
 import os
 import re
@@ -45,6 +46,17 @@ CHALLENGE = re.compile(
     r"anomaly\.js|captcha|select all (?:the )?squares|bots use duckduckgo|"
     r"unusual traffic|our systems have detected",
     re.IGNORECASE,
+)
+BRAVE_LAYOUT = re.compile(
+    r'title:"(?:\\.|[^"\\])*",url:"(?:\\.|[^"\\])*",'
+    r'full_title:void 0,description:"(?:\\.|[^"\\])*"',
+    re.S,
+)
+BRAVE_RESULT = re.compile(
+    r'title:"((?:\\.|[^"\\])*)",url:"((?:\\.|[^"\\])*)",'
+    r'full_title:void 0,description:"((?:\\.|[^"\\])*)"'
+    r'(?:(?!title:").)*?original:"((?:\\.|[^"\\])*)"',
+    re.S,
 )
 
 
@@ -175,6 +187,39 @@ class SearchHit:
 
     def as_dict(self) -> dict[str, str]:
         return {"url": self.url, "title": self.title, "snippet": self.snippet}
+
+
+def _decode_brave_text(value: str) -> str:
+    """Decode the JSON-style strings embedded in Brave's public HTML results."""
+    try:
+        value = json.loads('"' + value + '"')
+    except (json.JSONDecodeError, TypeError):
+        pass
+    value = html.unescape(value)
+    value = re.sub(r"<[^>]+>", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _parse_brave_results(body: str, limit: int) -> tuple[bool, list[SearchHit]]:
+    """Parse only Brave's observed result objects and their original URLs."""
+    recognized = bool(BRAVE_LAYOUT.search(body))
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    for match in BRAVE_RESULT.finditer(body):
+        url = canonical_video_url(_decode_brave_text(match.group(4)), base_url="https://search.brave.com/")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        hits.append(
+            SearchHit(
+                url=url,
+                title=_decode_brave_text(match.group(1)),
+                snippet=_decode_brave_text(match.group(3)),
+            )
+        )
+        if len(hits) >= limit:
+            break
+    return recognized, hits
 
 
 @dataclass(frozen=True)
@@ -354,6 +399,21 @@ class _HtmlSearchBackend:
             },
         )
 
+    def _parse_results(self, body: str, limit: int) -> tuple[bool, list[SearchHit]]:
+        parser = _ResultParser(self.parser_name)
+        parser.feed(body)
+        hits: list[SearchHit] = []
+        seen: set[str] = set()
+        for raw_url, title in parser.results:
+            url = canonical_video_url(raw_url, base_url=self.endpoint)
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            hits.append(SearchHit(url=url, title=title))
+            if len(hits) >= limit:
+                break
+        return parser.recognized_layout, hits
+
     def search(self, query: str, limit: int, timeout: float) -> BackendReport:
         _validate_query_options(query, limit, timeout)
         started = time.monotonic()
@@ -395,7 +455,10 @@ class _HtmlSearchBackend:
             )
         body = response.body.decode("utf-8", "replace")
         if response.status != 200:
-            reason = "search_engine_challenge" if CHALLENGE.search(body) else f"http_{response.status}"
+            if response.status == 429:
+                reason = "rate_limited"
+            else:
+                reason = "search_engine_challenge" if CHALLENGE.search(body) else f"http_{response.status}"
             return BackendReport(
                 backend=self.name,
                 status="unavailable",
@@ -414,9 +477,8 @@ class _HtmlSearchBackend:
                 elapsed_ms=elapsed_ms,
             )
 
-        parser = _ResultParser(self.parser_name)
-        parser.feed(body)
-        if not parser.recognized_layout:
+        recognized, hits = self._parse_results(body, limit)
+        if not recognized:
             return BackendReport(
                 backend=self.name,
                 status="unavailable",
@@ -426,16 +488,6 @@ class _HtmlSearchBackend:
                 elapsed_ms=elapsed_ms,
             )
 
-        hits: list[SearchHit] = []
-        seen: set[str] = set()
-        for raw_url, title in parser.results:
-            url = canonical_video_url(raw_url, base_url=self.endpoint)
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            hits.append(SearchHit(url=url, title=title))
-            if len(hits) >= limit:
-                break
         if hits:
             return BackendReport(
                 backend=self.name,
@@ -479,12 +531,27 @@ class DuckDuckGoBackend(_HtmlSearchBackend):
         return f"{self.endpoint}?q={quote_plus(_scoped_query(query))}"
 
 
+class BraveBackend(_HtmlSearchBackend):
+    """Brave public HTML search adapter (one request; no pagination or retries)."""
+
+    name = "brave"
+    endpoint = "https://search.brave.com/search"
+    parser_name = "brave"
+
+    def build_url(self, query: str, limit: int) -> str:
+        return f"{self.endpoint}?q={quote_plus(_scoped_query(query))}&source=web"
+
+    def _parse_results(self, body: str, limit: int) -> tuple[bool, list[SearchHit]]:
+        return _parse_brave_results(body, limit)
+
+
 BackendFactory = Callable[[Fetcher], SearchBackend]
 BACKEND_FACTORIES: dict[str, BackendFactory] = {
     "bing": BingBackend,
     "duckduckgo": DuckDuckGoBackend,
+    "brave": BraveBackend,
 }
-DEFAULT_BACKENDS = ("bing", "duckduckgo")
+DEFAULT_BACKENDS = ("bing", "duckduckgo", "brave")
 
 
 def register_backend(name: str, factory: BackendFactory, *, replace: bool = False) -> None:
@@ -594,10 +661,10 @@ class IndexDiscoveryAdapter:
         unavailable = len(backend_reports) - successful
         if successful == 0:
             status: Status = "unavailable"
-        elif unavailable:
+        elif merged or unavailable:
+            # Search-index hits are useful discovery leads, not verified or
+            # complete source observations; never label indexed results "ok".
             status = "partial"
-        elif merged:
-            status = "ok"
         else:
             status = "empty"
         return DiscoveryReport(
@@ -641,6 +708,11 @@ class IndexDiscoveryAdapter:
             items.append(VideoWithComments(video=record))
         meta = {"discovery": report.as_dict(), "profile": profile}
         errors = report.errors
+        if report.results:
+            errors += (
+                "search-index results are partial: they may be stale or incomplete; "
+                "video pages were not verified",
+            )
         return [
             CollectionBatch(
                 videos=tuple(items),
