@@ -250,6 +250,9 @@ def test_systemone_provider_is_wired_to_job_storage_and_distinct_prompt_version(
 
 def test_analysis_is_disabled_unless_provider_is_explicitly_selected(conn, monkeypatch):
     monkeypatch.delenv("COMMENT_ANALYSIS_PROVIDER", raising=False)
+    # Endpoint/model configuration alone must not opt collection into inference.
+    monkeypatch.setenv("SYSTEMONE_ENDPOINT_URL", "https://systemone.test/v1/systemone")
+    monkeypatch.setenv("SYSTEMONE_MODEL", "jev-1.13-free")
 
     outcome = run_job(conn, FixtureAdapter(), query="TinyShop")
 
