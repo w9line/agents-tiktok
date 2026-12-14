@@ -727,6 +727,11 @@ class TikTokCommentBackfill:
                         continue
                     if len(comments) >= page_accept_limit:
                         break
+                    # TikTok's cid permits skipping repeated rows before record conversion. Rows without one
+                    # still use _comment_record's canonical fallback ID and the ordinary seen-ID check.
+                    raw_cid = raw.get("cid")
+                    if raw_cid not in (None, "") and seen_in_state and str(raw_cid) in seen_in_state:
+                        continue
                     comment = (
                         _comment_record(raw, fallback_parent_id=parent_id)
                         if is_reply
