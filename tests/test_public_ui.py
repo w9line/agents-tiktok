@@ -71,7 +71,11 @@ def make_corpus(path, count: int = 25):
                 source_id=f"public-video-{number}",
                 url=url,
                 author="@PRIVATE_VIDEO_AUTHOR",
-                description=f"Urban bikes study {number} matching corpus term @DESCSECRET https://secret.example/video",
+                description=(
+                    f"Urban bikes study {number} matching corpus term "
+                    f"{'singleresult ' if number == 1 else ''}"
+                    "@DESCSECRET https://secret.example/video"
+                ),
                 published_at="2025-01-02T03:04:05Z",
                 raw={"private_meta": "RAW_PRIVATE_VIDEO_META"},
             )
@@ -102,6 +106,68 @@ def make_corpus(path, count: int = 25):
     conn.close()
 
 
+def make_multiterm_corpus(path):
+    conn = connect(path)
+    init_db(conn)
+    repo = Repository(conn)
+    records = (
+        (
+            "openrouter-free-ru",
+            "A practical OpenRouter guide for new users.",
+            "БЕСПЛАТНО можно пользоваться тестовыми моделями; contact alice@example.com.",
+            "@PRIVATE_OPENROUTER_AUTHOR",
+            {"private_marker": "PRIVATE_RAW_ONLY"},
+        ),
+        (
+            "openrouter-only",
+            "OpenRouter offers access to several models.",
+            "A separate note without search terms.",
+            "private",
+            {},
+        ),
+        (
+            "free-only-ru",
+            "Бесплатно можно пользоваться без подписки.",
+            "Ещё один публичный комментарий.",
+            "OpenRouter PRIVATE_AUTHOR_ONLY",
+            {"private_marker": "PRIVATE_RAW_ONLY"},
+        ),
+        (
+            "free-ai-api-en",
+            "FREE models for an AI tool via a public API.",
+            "Other public text.",
+            "private",
+            {},
+        ),
+    )
+    for number, (source_id, description, comment, author, raw) in enumerate(records, start=1):
+        video = repo.upsert_video(
+            VideoRecord(
+                source="tiktok",
+                source_id=source_id,
+                url=f"https://www.tiktok.com/video/{number}",
+                author=author,
+                description=description,
+                published_at="2025-01-02T03:04:05Z",
+                raw=raw,
+            )
+        )
+        repo.upsert_comment(
+            video.object_id,
+            CommentRecord(
+                source_id=f"public-comment-{number}",
+                text=comment,
+                author="@PRIVATE_COMMENT_AUTHOR",
+                raw={"private_marker": "PRIVATE_RAW_ONLY"},
+            ),
+        )
+    conn.execute(
+        "INSERT INTO collection_run(source, query, profile, status, started_at) "
+        "VALUES ('live', 'operatoronlyphrase', 'quick', 'succeeded', '2025-01-02T00:00:00Z')"
+    )
+    conn.close()
+
+
 def start_ui(path):
     conn = open_readonly(path)
     server = BoundedThreadingHTTPServer(("127.0.0.1", 0), make_handler(conn))
@@ -114,6 +180,42 @@ def stop_ui(conn, server, thread):
     server.server_close()
     thread.join(timeout=2)
     conn.close()
+
+
+def test_multiterm_search_handles_russian_english_and_private_fields(tmp_path):
+    db_path = tmp_path / "multiterm.sqlite3"
+    make_multiterm_corpus(db_path)
+    conn = open_readonly(db_path)
+    try:
+        russian = search_corpus(conn, "OpenRouter бесплатно")
+        assert russian["count"] == 3
+        assert russian["results"][0]["url"] == "https://www.tiktok.com/video/1"
+        assert russian["results"][0]["matched_in"] == ["description", "comments"]
+        assert "[email скрыт]" in russian["results"][0]["comment_snippets"][0]
+        assert "alice@example.com" not in json.dumps(russian)
+        assert all(
+            set(item["matched_in"]) <= {"description", "comments"}
+            for item in russian["results"]
+        )
+
+        english = search_corpus(conn, "free AI API")
+        assert english["count"] == 1
+        assert english["results"][0]["url"] == "https://www.tiktok.com/video/4"
+        assert english["results"][0]["matched_in"] == ["description"]
+
+        ordinary = search_corpus(conn, "OpenRouter")
+        assert ordinary["count"] == 2
+        assert all(item["matched_in"] == ["description"] for item in ordinary["results"])
+
+        # Operator query, author, and raw metadata are not public search fields.
+        for private_only in ("operatoronlyphrase", "PRIVATE_AUTHOR_ONLY", "PRIVATE_RAW_ONLY"):
+            assert search_corpus(conn, private_only)["count"] == 0
+        response_text = json.dumps(russian, ensure_ascii=False)
+        for secret in ("PRIVATE_OPENROUTER_AUTHOR", "PRIVATE_COMMENT_AUTHOR", "PRIVATE_RAW_ONLY"):
+            assert secret not in response_text
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+    finally:
+        conn.close()
 
 
 def test_read_only_search_returns_sanitized_dtos_and_caps_results(tmp_path):
@@ -160,7 +262,7 @@ def test_read_only_search_returns_sanitized_dtos_and_caps_results(tmp_path):
         status, one, _ = call(base, f"/api/public/search?{urlencode({'q': 'bikes', 'limit': '1'})}")
         assert status == 200 and one["count"] == 1
         assert one["results"][0]["url"] is None  # unsafe source URL is not rendered as a link
-        status, userless, _ = call(base, f"/api/public/search?{urlencode({'q': 'study 1 matching'})}")
+        status, userless, _ = call(base, f"/api/public/search?{urlencode({'q': 'singleresult'})}")
         assert status == 200 and userless["count"] == 1
         assert userless["results"][0]["url"] == "https://www.tiktok.com/video/1"
         assert call(base, "/api/public/search?q=%25_%26")[1]["count"] == 0

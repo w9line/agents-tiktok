@@ -59,6 +59,19 @@ SECURITY_HEADERS = {
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
+TOKEN_PATTERN = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _query_tokens(query: str) -> list[str]:
+    """Return unique Unicode-aware search terms from the already bounded query."""
+    return list(dict.fromkeys(match.casefold() for match in TOKEN_PATTERN.findall(query)))
+
+
+def _unicode_casefold(value: Any) -> str:
+    """SQLite's built-in LIKE/lower are ASCII-only; public search also covers Cyrillic."""
+    return "" if value is None else str(value).casefold()
+
+
 def open_readonly(path: str | Path) -> sqlite3.Connection:
     """Open an existing SQLite corpus without any write capability."""
     resolved = Path(path).expanduser().resolve(strict=True)
@@ -103,9 +116,12 @@ def _safe_video_url(value: Any) -> str | None:
     return f"https://{hostname}{parsed.path}"[:2048]
 
 
-def _like_pattern(query: str) -> str:
-    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+def _contains_sql(field_expression: str) -> str:
+    return f"instr(public_casefold(substr({field_expression}, 1, ?)), ?) > 0"
+
+
+def _contains_params(tokens: list[str]) -> list[Any]:
+    return [value for token in tokens for value in (MAX_SEARCH_FIELD_CHARS, token)]
 
 
 def search_corpus(conn: sqlite3.Connection, query: str, limit: int = MAX_RESULTS) -> dict[str, Any]:
@@ -117,34 +133,76 @@ def search_corpus(conn: sqlite3.Connection, query: str, limit: int = MAX_RESULTS
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RESULTS:
         raise ValueError(f"limit must be an integer from 1 to {MAX_RESULTS}")
 
-    pattern = _like_pattern(query)
-    rows = conn.execute(
+    tokens = _query_tokens(query)
+    if not tokens:
+        return {"query": query, "count": 0, "limit": limit, "results": []}
+
+    # SQLite's default LIKE/lower only case-fold ASCII. This deterministic
+    # function keeps Russian and other Unicode text searchable on the same
+    # bounded public description/comment prefixes.
+    conn.create_function("public_casefold", 1, _unicode_casefold, deterministic=True)
+    description_conditions = [
+        _contains_sql("v.description") for _token in tokens
+    ]
+    comment_conditions = [
+        "EXISTS(SELECT 1 FROM comment AS c WHERE c.video_id = v.id AND "
+        + _contains_sql("c.text")
+        + ")"
+        for _token in tokens
+    ]
+    score_terms = [
+        f"(CASE WHEN ({description_condition} OR {comment_condition}) THEN 1 ELSE 0 END)"
+        for description_condition, comment_condition in zip(
+            description_conditions, comment_conditions, strict=True
+        )
+    ]
+    description_match = " OR ".join(description_conditions)
+    comment_match = " OR ".join(comment_conditions)
+    any_match = " OR ".join(
+        f"({description_condition} OR {comment_condition})"
+        for description_condition, comment_condition in zip(
+            description_conditions, comment_conditions, strict=True
+        )
+    )
+    score_params = [
+        value
+        for token in tokens
+        for value in (MAX_SEARCH_FIELD_CHARS, token, MAX_SEARCH_FIELD_CHARS, token)
+    ]
+    description_params = _contains_params(tokens)
+    comment_params = _contains_params(tokens)
+    candidate_params = score_params
+    sql = (
+        "WITH scored AS ("
         "SELECT v.id, substr(v.url, 1, 2049) AS url, "
         "substr(v.description, 1, ?) AS description, "
         "substr(v.published_at, 1, 40) AS published_at, "
-        "CASE WHEN substr(v.description, 1, ?) LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END AS description_match, "
-        "EXISTS(SELECT 1 FROM comment c WHERE c.video_id = v.id "
-        "AND substr(c.text, 1, ?) LIKE ? ESCAPE '\\') "
-        "AS comment_match "
-        "FROM video v "
-        "WHERE v.source = 'tiktok' AND (substr(v.description, 1, ?) LIKE ? ESCAPE '\\' OR "
-        "EXISTS(SELECT 1 FROM comment c WHERE c.video_id = v.id "
-        "AND substr(c.text, 1, ?) LIKE ? ESCAPE '\\')) "
-        "ORDER BY v.id DESC LIMIT ?",
-        (
+        f"({ ' + '.join(score_terms) }) AS matched_token_count, "
+        f"CASE WHEN ({description_match}) THEN 1 ELSE 0 END AS description_match, "
+        f"CASE WHEN ({comment_match}) THEN 1 ELSE 0 END AS comment_match "
+        "FROM video AS v WHERE v.source = 'tiktok' AND ("
+        f"{any_match})) "
+        "SELECT id, url, description, published_at, matched_token_count, "
+        "description_match, comment_match FROM scored "
+        "WHERE matched_token_count > 0 "
+        "ORDER BY matched_token_count DESC, comment_match DESC, id DESC LIMIT ?"
+    )
+    rows = conn.execute(
+        sql,
+        [
             MAX_SEARCH_FIELD_CHARS,
-            MAX_SEARCH_FIELD_CHARS,
-            pattern,
-            MAX_SEARCH_FIELD_CHARS,
-            pattern,
-            MAX_SEARCH_FIELD_CHARS,
-            pattern,
-            MAX_SEARCH_FIELD_CHARS,
-            pattern,
+            *score_params,
+            *description_params,
+            *comment_params,
+            *candidate_params,
             limit,
-        ),
+        ],
     ).fetchall()
 
+    comment_match_sql = " OR ".join(
+        _contains_sql("text") for _token in tokens
+    )
+    comment_params = _contains_params(tokens)
     results: list[dict[str, Any]] = []
     for row in rows:
         matched_in = []
@@ -156,15 +214,9 @@ def search_corpus(conn: sqlite3.Connection, query: str, limit: int = MAX_RESULTS
         if row["comment_match"]:
             comments = conn.execute(
                 "SELECT substr(text, 1, ?) AS text FROM comment "
-                "WHERE video_id = ? AND substr(text, 1, ?) LIKE ? ESCAPE '\\' "
+                f"WHERE video_id = ? AND ({comment_match_sql}) "
                 "ORDER BY id DESC LIMIT ?",
-                (
-                    MAX_SEARCH_FIELD_CHARS,
-                    row["id"],
-                    MAX_SEARCH_FIELD_CHARS,
-                    pattern,
-                    MAX_COMMENT_SNIPPETS,
-                ),
+                [MAX_SEARCH_FIELD_CHARS, row["id"], *comment_params, MAX_COMMENT_SNIPPETS],
             ).fetchall()
             snippets = [_clean_text(comment["text"], MAX_COMMENT_CHARS) for comment in comments]
         results.append(
@@ -177,7 +229,6 @@ def search_corpus(conn: sqlite3.Connection, query: str, limit: int = MAX_RESULTS
             }
         )
     return {"query": query, "count": len(results), "limit": limit, "results": results}
-
 
 def make_handler(conn: sqlite3.Connection) -> type[BaseHTTPRequestHandler]:
     """Build the read-only public HTTP handler; no generic API proxy exists."""
