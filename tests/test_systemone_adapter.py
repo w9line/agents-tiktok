@@ -3,6 +3,8 @@
 No external requests: every test uses a fake JSON transport and synthetic text.
 """
 
+import ssl
+
 import pytest
 
 from agents_tiktok.model_adapters import (
@@ -14,6 +16,7 @@ from agents_tiktok.model_adapters import (
     RetryConfig,
     SystemOneConfig,
     SystemOneNoulAdapter,
+    UrllibJsonTransport,
     VideoContext,
     parse_systemone_response,
 )
@@ -57,6 +60,36 @@ def make_adapter(transport, **overrides):
     }
     config_kwargs.update(overrides)
     return SystemOneNoulAdapter(SystemOneConfig(**config_kwargs), transport=transport, sleep=lambda _: None)
+
+
+def test_urllib_transport_uses_verified_tls_context(monkeypatch):
+    captured = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return b"{}"
+
+    def fake_urlopen(request, *, timeout, context):
+        captured.update(request=request, timeout=timeout, context=context)
+        return Response()
+
+    monkeypatch.setattr("agents_tiktok.model_adapters.urllib.request.urlopen", fake_urlopen)
+
+    response = UrllibJsonTransport().post_json(
+        "https://systemone.test/inference/systemone/v1/systemone", {}, {}, 4
+    )
+
+    assert response == {}
+    assert captured["request"].full_url == "https://systemone.test/inference/systemone/v1/systemone"
+    assert captured["timeout"] == 4
+    assert captured["context"].verify_mode == ssl.CERT_REQUIRED
+    assert captured["context"].check_hostname is True
 
 
 def test_systemone_posts_documented_contract_and_keeps_parent_context():
