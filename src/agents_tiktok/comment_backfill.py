@@ -74,8 +74,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .db import transaction
-from .models import CollectionBatch, CommentRecord, VideoRecord, VideoWithComments
-from .repository import Repository
+from .models import CommentRecord, VideoRecord
+from .repository import Repository, utcnow
 from .sources import TikTokCommentClient, _comment_record
 
 BACKFILL_PROFILE = "very_deep"
@@ -610,7 +610,10 @@ class TikTokCommentBackfill:
                     cursor = int(state["cursor"])
 
                 remaining_total = self.limits.max_total_comments - int(state["accepted_total"])
-                count = min(self.limits.page_size, remaining_total) if remaining_total > 0 else 0
+                remaining_video = self.limits.max_comments_per_video - int(
+                    state.get("video_accepted", {}).get(video_id, 0)
+                )
+                count = min(self.limits.page_size, remaining_total, remaining_video)
                 if count <= 0:
                     stop("max_total_comments", status)
                     break
@@ -718,7 +721,7 @@ class TikTokCommentBackfill:
                 video_accepted = state.setdefault("video_accepted", {})
                 video_remaining = self.limits.max_comments_per_video - int(video_accepted.get(video_id, 0))
                 total_remaining = self.limits.max_total_comments - int(state["accepted_total"])
-                page_accept_limit = max(0, min(video_remaining, total_remaining))
+                page_accept_limit = max(0, min(video_remaining, total_remaining, count))
                 for raw in raw_comments:
                     if not isinstance(raw, dict):
                         continue
@@ -1047,19 +1050,118 @@ class TikTokCommentBackfill:
             published_at=video_row["published_at"] if video_row else None,
             raw={"id": video_id, "collection_method": "public_comment_list_api"},
         )
-        batch = CollectionBatch(
-            videos=(VideoWithComments(video=video, comments=tuple(comments)),),
-            pages_fetched=1,
-            meta={"video_id": video_id, "collected_via": BACKFILL_RUN_MODE},
-        )
+        inserted = updated = unchanged = evidence_created = 0
         with transaction(self.conn):
-            stats = repo.ingest_batch(run_id, batch)
-        return (
-            stats.comments_inserted,
-            stats.comments_updated,
-            stats.comments_unchanged,
-            stats.evidence_created,
-        )
+            video_result = repo.upsert_video(video)
+            if (
+                repo.add_evidence(
+                    run_id=run_id,
+                    object_type="video",
+                    object_id=video_result.object_id,
+                    source=video.source,
+                    source_url=video.url,
+                    quote=video.description,
+                    locator=f"video:{video.source_id}",
+                )
+                is not None
+            ):
+                evidence_created += 1
+
+            if comments:
+                comment_ids = [comment.source_id for comment in comments]
+                placeholders = ",".join("?" for _ in comment_ids)
+                existing_rows = self.conn.execute(
+                    f"SELECT source_id FROM comment WHERE video_id = ? AND source_id IN ({placeholders})",
+                    (video_result.object_id, *comment_ids),
+                ).fetchall()
+                existing_ids = {str(row["source_id"]) for row in existing_rows}
+                new_comments = [comment for comment in comments if comment.source_id not in existing_ids]
+
+                # Existing rows retain Repository's precise update/hash/volatile-like
+                # count semantics. New rows are known absent under this IMMEDIATE
+                # transaction, so persist them and their evidence in bounded batches
+                # rather than issuing two lookups/writes per comment from Python.
+                for comment in comments:
+                    if comment.source_id not in existing_ids:
+                        continue
+                    result = repo.upsert_comment(video_result.object_id, comment)
+                    if result.action == "inserted":
+                        inserted += 1
+                    elif result.action == "updated":
+                        updated += 1
+                    else:
+                        unchanged += 1
+                    if (
+                        repo.add_evidence(
+                            run_id=run_id,
+                            object_type="comment",
+                            object_id=result.object_id,
+                            source=video.source,
+                            source_url=video.url,
+                            quote=comment.text,
+                            locator=f"comment:{comment.source_id}",
+                        )
+                        is not None
+                    ):
+                        evidence_created += 1
+
+                if new_comments:
+                    insert_rows = [
+                        (
+                            video_result.object_id,
+                            comment.source_id,
+                            comment.parent_source_id,
+                            comment.author,
+                            comment.text,
+                            comment.like_count,
+                            comment.published_at,
+                            utcnow(),
+                            json.dumps(comment.raw, ensure_ascii=False, sort_keys=True, default=str),
+                            comment.hash(),
+                        )
+                        for comment in new_comments
+                    ]
+                    self.conn.executemany(
+                        "INSERT INTO comment(video_id, source_id, parent_source_id, "
+                        "author, text, like_count, "
+                        "published_at, first_seen_at, raw_json, content_hash) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        insert_rows,
+                    )
+                    new_ids = [comment.source_id for comment in new_comments]
+                    new_placeholders = ",".join("?" for _ in new_ids)
+                    id_query = (
+                        "SELECT id, source_id FROM comment WHERE video_id = ? AND source_id IN "
+                        f"({new_placeholders})"
+                    )
+                    id_rows = self.conn.execute(id_query, (video_result.object_id, *new_ids)).fetchall()
+                    object_ids = {str(row["source_id"]): int(row["id"]) for row in id_rows}
+                    if len(object_ids) != len(new_comments):
+                        raise sqlite3.IntegrityError("bulk-inserted comments could not be read back")
+                    evidence_rows = [
+                        (
+                            run_id,
+                            "comment",
+                            object_ids[comment.source_id],
+                            video.source,
+                            video.url,
+                            comment.text,
+                            f"comment:{comment.source_id}",
+                            utcnow(),
+                        )
+                        for comment in new_comments
+                    ]
+                    cursor = self.conn.executemany(
+                        "INSERT INTO evidence(run_id, object_type, object_id, source, source_url, "
+                        "quote, locator, "
+                        "captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(object_type, object_id, run_id) DO NOTHING",
+                        evidence_rows,
+                    )
+                    inserted += len(new_comments)
+                    evidence_created += cursor.rowcount
+
+        return inserted, updated, unchanged, evidence_created
 
 
 def _new_state(signature: str, candidates: list[str], run_id: int | None) -> dict[str, Any]:
