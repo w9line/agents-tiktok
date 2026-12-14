@@ -64,15 +64,19 @@ coverage.
 
 ## D9 — Search-index discovery is a distinct, bounded fallback
 
-`IndexDiscoveryAdapter` queries configurable public search-index backends (Bing
-and DuckDuckGo by default), at most one SERP per backend and no more than 20
+`IndexDiscoveryAdapter` queries configurable public search-index backends (Bing,
+DuckDuckGo, and Brave by default), at most one SERP per backend and no more than 20
 canonical TikTok video URLs per query. It validates `@user/video/<id>` URLs,
 unpacks known search-result redirect links without following TikTok redirects,
-and deduplicates canonical URLs while retaining index provenance. A blocked or
+and deduplicates canonical URLs while retaining per-index provenance. A blocked or
 unrecognized response is `unavailable`, never `empty`; multiple indexes with
-partial availability produce `partial`. Search-index discovery is not native
-TikTok search, video-page verification, or evidence of complete/current
-coverage, and a per-backend challenge (e.g. DuckDuckGo HTTP 202) is recorded as
+partial availability produce `partial`. Any returned indexed video URLs make the
+overall discovery/job status `partial`, even if each SERP parsed successfully,
+because indexed hits are not verified TikTok pages and may be stale/incomplete.
+Brave HTTP 429 is recorded as `rate_limited`; that provider is not retried, while
+other configured backends/fallback adapters remain eligible. Search-index
+discovery is not native TikTok search or evidence of complete/current coverage,
+and a per-backend challenge (e.g. DuckDuckGo HTTP 202) is recorded as
 `unavailable` — it is never surfaced as a live success.
 
 ## D10 — Discovery routing is bounded and provider-neutral
@@ -80,7 +84,8 @@ coverage, and a per-backend challenge (e.g. DuckDuckGo HTTP 202) is recorded as
 `DiscoveryAdapterRouter` accepts up to eight named adapters and defaults to one
 retry per adapter (hard maximum five). It retries common transient network
 exceptions and explicit no-data failures; invalid provider responses fall
-through immediately. A zero-result response is trusted only when it reports at
+through immediately. A search-index HTTP 429 is explicitly non-retryable for that
+backend, preventing an immediate repeat request. A zero-result response is trusted only when it reports at
 least one fetched page. Refusals (including a TikTok browser HTTP 403) are not
 zero-result successes; they fail over immediately. Failures are retained as
 ordered per-adapter attempts, including observed pages. Failed attempts with

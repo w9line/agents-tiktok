@@ -29,3 +29,14 @@ configured default CA file did not exist (`CERTIFICATE_VERIFY_FAILED`). The
 adapter now falls back to the existing system CA bundle when no explicit
 `SSL_CERT_FILE` is set; the final smoke succeeded with normal TLS validation.
 No verification bypass, static result, or fixture was used in the live run.
+
+## Brave integration smoke
+
+**Observed:** 2026-12-14 03:15 UTC. The integrated CLI ran one Brave request for
+`AI router` through the configured VPN proxy, with a 12-second request timeout
+and a maximum of 3 canonical URLs. Brave returned HTTP 429; the adapter reported
+`unavailable` with reason `rate_limited`, zero results, and CLI exit code 1. This
+is not a zero-result search and no retry or challenge workaround was attempted.
+The offline router test verifies the 429 path is not retried and another adapter
+can still be selected. A successful Brave SERP and live extracted video URL were
+not verified in this smoke; no source video was fabricated.
