@@ -10,7 +10,9 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 > responses and connection failures are recorded as errors, never successful
 > zero-result searches. All sources are bounded samples, not complete coverage.
 > The provider-neutral discovery router adds bounded retries/failover and attempt
-> traces, but is not wired into the default CLI. See [model configuration](docs/MODEL_ADAPTERS.md),
+> traces to the explicit `--live` path (browser first, then public search indexes).
+> Fixtures and MCP stay fixture-backed; indexed URLs are clearly attributed and
+> are not native TikTok search or verified video pages. See [model configuration](docs/MODEL_ADAPTERS.md),
 > [index smoke](docs/INDEX_DISCOVERY_SMOKE.md), and [open gaps](docs/OPEN_GAPS.md).
 
 ## What exists today
@@ -24,16 +26,19 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Bounded live comment/reply collection for a supplied video ID | implemented; unofficial endpoints, incomplete coverage is possible |
 | Search-index video discovery (Bing, DuckDuckGo) | implemented; bounded; challenges/errors are unavailable, never success |
 | Optional Tokscrape browser search and top-level comments | implemented; bounded live route with recorded errors/coverage |
-| Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; caller supplies adapters |
+| Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; `--live` uses browser then search-index fallback |
 | MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested; fixture-backed and synchronous |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
 
-`DiscoveryAdapterRouter` wraps application-supplied `SourceAdapter` implementations
-(for example, the index-discovery adapter or live browser adapter) and can be
-passed to `run_job` or an API adapter factory. It records bounded retry/fallback
-attempts and pages; the router is not wired into the default CLI.
+`DiscoveryAdapterRouter` wraps source adapters: for the standard `--live` CLI
+route it tries the live browser first and then the Bing/DuckDuckGo search index
+adapter if the browser is refused or returns an unusable response. It records
+bounded retry/fallback attempts and page counts. A successful search-index
+fallback is marked `partial` and retains its own index source and raw title /
+snippet; it does not invent comments or replace failed browser data. Fixture
+jobs, MCP, and the standalone `discover` command remain separate.
 
 ## Quick start
 
@@ -123,7 +128,11 @@ request timings, limits and errors. Video rows retain the returned URL, caption,
 ID, normalized comments and raw public payload. Transient empty API responses,
 nonzero API status codes and connection failures are errors; partial records are
 retained with a `partial` run status. A successful response with no matching
-videos is distinct from a failed response. No coverage completeness is implied.
+videos is distinct from a failed response. In `--live`, an HTTP 403/CAPTCHA or
+unusable browser response fails over to the public indexes; that result is
+source-attributed, contains no invented comments, and the run is `partial`.
+Indexing is neither native TikTok search nor page verification; no completeness
+is implied.
 
 ### Tokscrape attribution and license
 

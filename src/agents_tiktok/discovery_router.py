@@ -21,6 +21,16 @@ MAX_ADAPTERS = 8
 MAX_RETRIES_PER_ADAPTER = 5
 DEFAULT_RETRIES_PER_ADAPTER = 1
 DEFAULT_RETRY_DELAY_SECONDS = 0.25
+MAX_RETRY_DELAY_SECONDS = 2.0
+
+# Adapters that observed pages before failing can attach this callable to their
+# exception. The router calls it at most once to record *actual* pages already
+# spent, instead of assuming zero (which would understate a failed attempt).
+PagesObserved = Callable[[], int]
+
+# Hard ceiling on pages reported by a single failed attempt (per-profile page
+# budgets are far below this); keeps a buggy adapter from inflating coverage.
+MAX_OBSERVED_PAGES = 500
 
 
 class DiscoveryAdapterError(RuntimeError):
@@ -62,6 +72,9 @@ class DiscoveryAdapterRouter:
     A valid response containing no videos is a successful zero-result search
     and does not trigger a fallback. It must include at least one fetched page
     so an unobserved/empty adapter response cannot masquerade as zero results.
+    A refusal (a provider error page or typed block, e.g. live-observed
+    TikTok search HTTP 403) is a failure and fails over; it is never counted
+    as zero results.
     A response with some videos and page errors is returned as partial data;
     it is not replaced by a later provider. Failures with no usable videos
     trigger bounded retries and then the next adapter.
@@ -69,7 +82,10 @@ class DiscoveryAdapterRouter:
     ``retryable_exceptions`` defaults to common transient network exceptions.
     Other exceptions are reported and fall through immediately. Each returned
     batch's first ``meta`` entry receives a ``discovery_router`` trace. Pages
-    reported by failed providers are included in run coverage accounting.
+    reported by failed providers are included in run coverage accounting; an
+    adapter that raises after observing pages exposes a ``pages_observed()``
+    callable on its exception and those pages are recorded too (unknown pages
+    are never assumed).
     """
 
     name = "discovery-router"
@@ -134,13 +150,15 @@ class DiscoveryAdapterRouter:
                     ]
                 except Exception as exc:  # noqa: BLE001 - each failure is surfaced below
                     is_retryable = isinstance(exc, self.retryable_exceptions)
+                    observed_pages = _observed_pages(exc)
+                    failed_pages += observed_pages
                     attempt = {
                         "adapter": adapter.name,
                         "attempt": attempt_number,
                         "status": "failed",
                         "error": _error_text(exc),
                         "retryable": is_retryable,
-                        "pages_fetched": 0,
+                        "pages_fetched": observed_pages,
                     }
                     attempts.append(attempt)
                     if is_retryable and attempt_number <= self.max_retries_per_adapter:
@@ -214,7 +232,8 @@ class DiscoveryAdapterRouter:
 
     def _pause_before_retry(self, attempt_number: int) -> None:
         if self.retry_delay_seconds:
-            self._sleep(min(self.retry_delay_seconds * (2 ** (attempt_number - 1)), 2.0))
+            delay = min(self.retry_delay_seconds * (2 ** (attempt_number - 1)), MAX_RETRY_DELAY_SECONDS)
+            self._sleep(delay)
 
     @staticmethod
     def _validate_batches(adapter_name: str, batches: Any) -> list[CollectionBatch]:
@@ -257,6 +276,25 @@ class DiscoveryAdapterRouter:
 def _error_text(exc: Exception) -> str:
     message = str(exc).strip() or type(exc).__name__
     return _bounded(f"{type(exc).__name__}: {_safe_message(message)}")
+
+
+def _observed_pages(exc: Exception) -> int:
+    """Read pages an adapter actually observed before raising; unknown means 0.
+
+    Only a callable is trusted (never a raw attribute value), and it is called
+    at most once with all failures contained: a broken probe must not hide the
+    original error, and an absurd count is clamped to the configured cap.
+    """
+    probe = getattr(exc, "pages_observed", None)
+    if not callable(probe):
+        return 0
+    try:
+        value = probe()
+    except Exception:  # noqa: BLE001 - page accounting must never mask the failure
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return min(value, MAX_OBSERVED_PAGES)
 
 
 def _safe_message(message: str) -> str:

@@ -30,7 +30,7 @@ from .discovery_router import DiscoveryAdapterError as DiscoveryAdapterError
 from .discovery_router import DiscoveryAdapterRouter as DiscoveryAdapterRouter
 from .discovery_router import DiscoveryError as DiscoveryError
 from .models import CollectionBatch, VideoRecord, VideoWithComments
-from .sources import SEARCH_PROFILES
+from .sources import SEARCH_PROFILES, SourceAdapter
 
 MAX_QUERY_LENGTH = 500
 MAX_RESULTS = 20
@@ -649,3 +649,50 @@ class IndexDiscoveryAdapter:
                 meta=meta,
             )
         ]
+
+
+def build_discovery_router(
+    *,
+    browser: bool = True,
+    index: bool = True,
+    max_retries_per_adapter: int = 1,
+    retry_delay_seconds: float = 2.0,
+    index_backends: Sequence[str | SearchBackend] | str = DEFAULT_BACKENDS,
+    index_adapter: SourceAdapter | None = None,
+    browser_adapter: SourceAdapter | None = None,
+    limit: int = 10,
+    timeout: float = 12.0,
+    **browser_options: Any,
+) -> DiscoveryAdapterRouter:
+    """Assemble the live failover route: browser search first, index second.
+
+    ``--live`` opts callers into this route; fixture, MCP and non-live routes stay
+    unchanged (D10). The browser adapter raises a typed refusal (HTTP 403/CAPTCHA)
+    instead of returning an empty batch, so a blocked query fails over to the index
+    rather than being recorded as a zero-result success. ``retry_delay_seconds``
+    is the initial delay; backoff doubles it up to ``MAX_RETRY_DELAY_SECONDS``.
+    """
+    if not browser and not index:
+        raise ValueError("at least one discovery source must be enabled")
+    adapters: list[SourceAdapter] = []
+    if browser:
+        if browser_adapter is not None:
+            adapters.append(browser_adapter)
+        else:
+            from .browser import TikTokBrowserAdapter
+
+            adapters.append(TikTokBrowserAdapter(**browser_options))
+    if index:
+        adapters.append(
+            index_adapter
+            if index_adapter is not None
+            else IndexDiscoveryAdapter(index_backends, limit=limit, timeout=timeout)
+        )
+    names = [adapter.name for adapter in adapters]
+    if len(set(names)) != len(names):
+        raise ValueError(f"discovery adapter names must be unique: {names}")
+    return DiscoveryAdapterRouter(
+        adapters,
+        max_retries_per_adapter=max_retries_per_adapter,
+        retry_delay_seconds=retry_delay_seconds,
+    )

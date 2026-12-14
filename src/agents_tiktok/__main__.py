@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .api import serve
 from .db import connect, init_db
-from .discovery import BACKEND_FACTORIES, IndexDiscoveryAdapter
+from .discovery import BACKEND_FACTORIES, IndexDiscoveryAdapter, build_discovery_router
 from .jobs import job_report, run_job
 from .mcp_server import serve_stdio
 from .repository import Repository
@@ -29,9 +29,9 @@ def _open(path: str):
 
 def _adapter(args):
     if args.live:
-        from .browser import TikTokBrowserAdapter
-
-        return TikTokBrowserAdapter(
+        return build_discovery_router(
+            browser=True,
+            index=True,
             proxy=args.proxy,
             chromium_path=args.chromium,
             profile_dir=args.profile_dir,
@@ -136,7 +136,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 2
     conn = _open(args.db)
     httpd = serve(conn, lambda: adapter, host=args.host, port=args.port, verbose=args.verbose)
-    source = "live TikTok" if args.live else "local fixture"
+    source = "live TikTok browser with search-index fallback" if args.live else "local fixture"
     print(f"serving on http://{args.host}:{args.port} ({source}-backed)")
     try:
         httpd.serve_forever()

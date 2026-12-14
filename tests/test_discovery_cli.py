@@ -36,6 +36,47 @@ def test_discover_cli_reports_partial_results_and_selected_backend(monkeypatch, 
     assert output["errors"] == ["duckduckgo: search_engine_challenge (HTTP 202)"]
 
 
+def test_live_cli_adapter_builds_browser_then_index_fallback(monkeypatch):
+    from agents_tiktok.__main__ import _adapter, build_parser
+
+    seen = {}
+    sentinel = object()
+
+    def fake_builder(**kwargs):
+        seen.update(kwargs)
+        return sentinel
+
+    monkeypatch.setattr("agents_tiktok.__main__.build_discovery_router", fake_builder)
+    args = build_parser().parse_args(
+        [
+            "run",
+            "AI router",
+            "--live",
+            "--proxy",
+            "http://127.0.0.1:10808",
+            "--chromium",
+            "/usr/bin/chromium",
+            "--profile-dir",
+            "/tmp/anonymous-profile",
+            "--videos",
+            "3",
+            "--comments",
+            "9",
+        ]
+    )
+
+    assert _adapter(args) is sentinel
+    assert seen == {
+        "browser": True,
+        "index": True,
+        "proxy": "http://127.0.0.1:10808",
+        "chromium_path": "/usr/bin/chromium",
+        "profile_dir": "/tmp/anonymous-profile",
+        "max_videos": 3,
+        "max_comments_per_video": 9,
+    }
+
+
 def test_discover_cli_does_not_create_database_directory(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 

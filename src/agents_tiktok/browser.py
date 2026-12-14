@@ -11,6 +11,7 @@ import math
 import os
 import re
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,33 @@ TOKSCRAPE_VERSION = "0.5.1"
 
 class _SearchPageBudgetReached(Exception):
     """Internal stop signal: the configured search-page budget was reached."""
+
+
+class TikTokSearchBlocked(RuntimeError):
+    """The live browser search was served an error page, not a result list.
+
+    TikTok answered with an HTTP status of 400 or above (or a status-less
+    challenge/CAPTCHA page) using this proxy. Live evidence: the same host
+    returned ``robot`` 3 videos/9 comments but ``AI router`` two times
+    ``status 403``. That is a refusal, not an empty search, so it is raised
+    instead of being returned as a zero-result batch: the router fails over
+    and the run records the reason. It is a ``RuntimeError`` (not an
+    ``OSError``) so it is never mistaken for a transient network error.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None,
+        pages_observed: Callable[[], int],
+        captcha: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.captcha = captcha
+        # Read lazily so the count includes pages of the failing attempt.
+        self.pages_observed = pages_observed
 
 
 def _safe_error(exc: Exception, proxy: str | None) -> str:
@@ -52,6 +80,15 @@ def _safe_proxy_address(proxy: str | None) -> str | None:
         return f"{parsed.scheme}://{host}{port}"
     except ValueError:
         return "configured"
+
+
+def _status_from_exception(exc: Exception) -> int | None:
+    """Extract an HTTP refusal code from common transport/library messages."""
+    match = re.search(r"(?i)\b(?:HTTP|status(?:_code)?)\s*[:=]?\s*(\d{3})\b", str(exc))
+    if match is None:
+        return None
+    status = int(match.group(1))
+    return status if 400 <= status <= 599 else None
 
 
 def _iso(value: Any) -> str | None:
@@ -97,7 +134,7 @@ class TikTokBrowserAdapter:
         self.max_comments_per_video = max_comments_per_video
 
     def search(self, query: str, profile: str) -> list[CollectionBatch]:
-        """Collect one bounded result batch; network failures stay visible in it."""
+        """Collect one bounded result batch; refusals are typed failures, never empty success."""
         if profile not in SEARCH_PROFILES:
             raise ValueError(f"unknown profile: {profile}")
         try:
@@ -213,12 +250,33 @@ class TikTokBrowserAdapter:
                     "request_count": params.get("count"),
                 }
                 request_started = time.monotonic()
+                captcha_flag = bool(captcha_on_warmup)
                 try:
                     data = await original_request_json(url, params, from_page=from_page, retries=retries)
                     if data.get("status_code") not in (None, 0, "0"):
                         raise RuntimeError(f"TikTok API status_code={data.get('status_code')}")
+                    status = data.get("statusCode", data.get("http_status"))
+                    http_status = status if isinstance(status, int) and not isinstance(status, bool) else None
+                    if is_search and http_status is not None and http_status >= 400:
+                        raise TikTokSearchBlocked(
+                            f"TikTok search HTTP {http_status}",
+                            status=http_status,
+                            captcha=captcha_flag,
+                            pages_observed=lambda: search_pages_fetched,
+                        )
                     if is_search and "data" not in data:
-                        raise RuntimeError("TikTok search JSON is missing the data list")
+                        if http_status is not None and http_status >= 400:
+                            reason = f"TikTok search HTTP {http_status}"
+                        elif captcha_flag:
+                            reason = "TikTok search returned a CAPTCHA/challenge page"
+                        else:
+                            reason = "TikTok search JSON is missing the data list"
+                        raise TikTokSearchBlocked(
+                            reason,
+                            status=http_status,
+                            captcha=captcha_flag,
+                            pages_observed=lambda: search_pages_fetched,
+                        )
                     if "/api/comment/" in path and "comments" not in data:
                         raise RuntimeError("TikTok comments JSON is missing the comments list")
                     item_key = "comments" if "/api/comment/" in path else "data"
@@ -239,7 +297,20 @@ class TikTokBrowserAdapter:
                     return data
                 except _SearchPageBudgetReached:
                     raise
+                except TikTokSearchBlocked as exc:
+                    record.update({"status": "blocked", "error": _safe_error(exc, self.proxy)})
+                    raise
                 except Exception as exc:
+                    status = _status_from_exception(exc) if is_search else None
+                    if status is not None:
+                        blocked = TikTokSearchBlocked(
+                            f"TikTok search HTTP {status}",
+                            status=status,
+                            captcha=captcha_flag,
+                            pages_observed=lambda: search_pages_fetched,
+                        )
+                        record.update({"status": "blocked", "error": _safe_error(blocked, self.proxy)})
+                        raise blocked from None
                     record.update({"status": "error", "error": _safe_error(exc, self.proxy)})
                     raise
                 finally:
@@ -311,8 +382,14 @@ class TikTokBrowserAdapter:
                 # Normal bounded stop, not an API failure. The last successful
                 # page's has_more value is retained in api_calls/meta.
                 pagination_budget_reached = True
+            except TikTokSearchBlocked:
+                # A refusal is never recorded as a partial batch: a run of
+                # partial batches with no videos would be a silent zero-result.
+                raise
             except Exception as exc:
                 errors.append(f"search: {_safe_error(exc, self.proxy)}")
+        except TikTokSearchBlocked:
+            raise
         except Exception as exc:
             errors.append(f"browser_start_or_setup: {_safe_error(exc, self.proxy)}")
         finally:

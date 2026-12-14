@@ -5,11 +5,13 @@ Ordered by what blocks the most value.
 1. **Native TikTok discovery and overall coverage.** The bounded search-index
    fallback and optional live Tokscrape browser adapter are implemented, but
    indexed URLs are not native-search results and neither route guarantees
-   completeness. A provider-neutral retry/failover router records attempts and
-   page trace, but is not wired into the default CLI. Index challenges/empty
-   payloads and browser request errors must remain explicit failures, not
-   zero-result success. See `INDEX_DISCOVERY_SMOKE.md`; recheck unique video
-   IDs/URLs and comments across queries.
+   completeness. The browser-first CLI `--live` route uses the discovery router
+   and a public index fallback. TikTok HTTP 403 refusals are distinct from a
+   valid empty response and cause immediate fallback; run metadata retains
+   attempts/pages and a successful fallback is marked partial. Index challenges
+   and malformed responses remain explicit failures, not zero-result success.
+   See `INDEX_DISCOVERY_SMOKE.md`; recheck unique video IDs/URLs and comments
+   across queries.
 2. **Live comment endpoint stability and coverage.** Public comment/reply routes
    and Tokscrape top-level comment collection are unofficial and may change,
    rate-limit, or return incomplete data. Profiles cap pages and item counts;
