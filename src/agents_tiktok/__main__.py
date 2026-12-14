@@ -135,7 +135,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print("error: choose --live or --fixture for a collection source.", file=sys.stderr)
         return 2
     conn = _open(args.db)
-    httpd = serve(conn, lambda: adapter, host=args.host, port=args.port, verbose=args.verbose)
+    httpd = serve(
+        conn,
+        lambda: adapter,
+        host=args.host,
+        port=args.port,
+        verbose=args.verbose,
+        source="live" if args.live else "fixture",
+        # A browser-backed adapter instance is shared by the factory; serialize
+        # live jobs rather than invoking it concurrently from multiple workers.
+        max_concurrency=1 if args.live else 2,
+    )
     source = "live TikTok browser with search-index fallback" if args.live else "local fixture"
     print(f"serving on http://{args.host}:{args.port} ({source}-backed)")
     try:
@@ -144,6 +154,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         pass
     finally:
         httpd.server_close()
+        httpd.job_runner.shutdown()  # type: ignore[attr-defined]
     return 0
 
 

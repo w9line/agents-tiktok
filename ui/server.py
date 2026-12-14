@@ -89,6 +89,8 @@ def make_handler(api_base: str = "http://127.0.0.1:8080") -> type[BaseHTTPReques
             self._send(405, "application/json; charset=utf-8", b'{"error":"method not allowed"}')
 
         def do_DELETE(self) -> None:  # noqa: N802
+            if urlsplit(self.path).path.startswith("/api/"):
+                return self._proxy()
             self._send(405, "application/json; charset=utf-8", b'{"error":"method not allowed"}')
 
     return Handler

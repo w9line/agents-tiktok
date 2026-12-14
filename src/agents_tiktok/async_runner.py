@@ -1,0 +1,617 @@
+"""In-process background job runner: enqueue, status, cancellation, limits.
+
+The database row in ``collection_run`` is the source of truth. A worker thread
+claims a queued row with an atomic compare-and-set, then runs the ordinary
+synchronous :func:`agents_tiktok.jobs.run_job` against its **own** SQLite
+connection. Nothing about the corpus schema changes: an async job is the same
+kind of collection run, only started in the background.
+
+Lifecycle
+---------
+    queued -> running -> succeeded | partial | failed | cancelled
+
+* ``queued``    row exists, no worker owns it yet (survives a process restart).
+* ``running``   exactly one worker owns it (``worker_id`` + ``heartbeat_at``).
+* terminal      finished by the runner, or ``cancelled`` by a user request.
+
+Cancellation is cooperative and reliable in both windows:
+
+* queued: the row is moved straight to ``cancelled``; a worker that later tries
+  to claim it fails the compare-and-set and never starts collection.
+* running: the ownership token is revoked immediately by ``cancel_job``; the
+  worker notices at the next checkpoint (between adapter batches), stops,
+  marks the row ``cancelled`` and only then does any worker touch the row's
+  final state. Batches already committed by ``run_job`` stay in the corpus and
+  are recorded in ``meta["batches_committed"]``.
+
+Resource limits (per runner, enforced with primitives, not hopes)
+-----------------------------------------------------------------
+* ``max_concurrency`` worker threads —— excess jobs stay ``queued``.
+* per-job wall-clock deadline (``job_timeout``) —— an expired job is marked
+  ``failed`` with a bounded ``timed out after Ns`` error. A ``run_job`` that is
+  still blocked inside its adapter is abandoned, not silently retried.
+* bounded queue (``max_queue``) —— ``enqueue`` raises ``JobQueueFull`` instead
+  of growing without limit.
+* ``max_jobs_per_submitter`` —— the submitter is a local escape hatch for the
+  MCP/HTTP surface (e.g. a ``client_id``), so one caller cannot flood the queue.
+
+Everything here is stdlib-only and offline; the bundled adapter is fixture
+backed, so a background job is a real background job over fixture data, not a
+live TikTok search.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from .db import connect, init_db, transaction
+from .jobs import JobCancelled, JobOutcome, run_job
+from .repository import Repository, utcnow
+from .sources import SEARCH_PROFILES, SourceAdapter
+
+QUEUED = "queued"
+RUNNING = "running"
+TERMINAL_STATUSES = frozenset({"succeeded", "partial", "failed", "cancelled"})
+ALL_STATUSES = frozenset({QUEUED, RUNNING}) | TERMINAL_STATUSES
+
+EXECUTION_NOTE = (
+    "Background execution: start returns a job_id before collection finishes. "
+    "Results depend on the configured source adapter; fixture-backed results are not from live TikTok."
+)
+LIVE_EXECUTION_NOTE = (
+    "Background execution uses the configured live browser/index fallback. "
+    "Results are bounded and may be partial or unavailable; they are not a completeness claim."
+)
+
+
+class JobQueueFull(RuntimeError):
+    """Raised when enqueue would exceed a configured queue/submitter limit."""
+
+
+class UnknownJob(LookupError):
+    """Raised when a job id does not exist."""
+
+
+@dataclass(frozen=True)
+class EnqueuedJob:
+    job_id: int
+    status: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"job_id": self.job_id, "status": self.status}
+
+
+class BatchCheckpoint:
+    """Adapter proxy that lets the runner observe progress and cancellation.
+
+    ``run_job`` consumes ``adapter.search(...)`` as a list, so the checkpoint
+    cannot wrap iteration inside a running loop. Instead it wraps the adapter's
+    ``search`` and consults the cancellation hook immediately before and after
+    the adapter call; the runner additionally polls between jobs and on the
+    deadline. Adapters that return many batches still finish as one adapter
+    call, which is recorded honestly in the job meta.
+    """
+
+    def __init__(self, adapter: SourceAdapter, hook: Callable[[], None]) -> None:
+        self._adapter = adapter
+        self._hook = hook
+        self.name = adapter.name
+
+    def search(self, query: str, profile: str):
+        self._hook()
+        return self._adapter.search(query, profile)
+
+
+def claim_job(conn: sqlite3.Connection, job_id: int, worker_id: str) -> bool:
+    """Atomically move one ``queued`` job to ``running`` for this worker.
+
+    The compare-and-set is the only place a worker may take ownership, so two
+    workers can never both start the same job and a cancelled queued job can
+    never be started.
+    """
+    with transaction(conn):
+        cur = conn.execute(
+            "UPDATE collection_run SET status = 'running', worker_id = ?, started_at = ?, heartbeat_at = ? "
+            "WHERE id = ? AND status = 'queued'",
+            (worker_id, utcnow(), utcnow(), job_id),
+        )
+        claimed = cur.rowcount == 1
+    return claimed
+
+
+def heartbeat(conn: sqlite3.Connection, job_id: int, worker_id: str) -> bool:
+    """Refresh liveness for a job this worker still owns; False means lost."""
+    with transaction(conn):
+        cur = conn.execute(
+            "UPDATE collection_run SET heartbeat_at = ? WHERE id = ? "
+            "AND status = 'running' AND worker_id = ?",
+            (utcnow(), job_id, worker_id),
+        )
+        alive = cur.rowcount == 1
+    return alive
+
+
+def owns_job(conn: sqlite3.Connection, job_id: int, worker_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM collection_run WHERE id = ? AND status = 'running' AND worker_id = ?",
+        (job_id, worker_id),
+    ).fetchone()
+    return row is not None
+
+
+def cancel_job(conn: sqlite3.Connection, job_id: int) -> dict[str, Any]:
+    """Request cancellation. Returns the job's status after the request.
+
+    A queued job is cancelled immediately. A running job is marked ``cancelling``
+    and its ownership token cleared so the worker's next checkpoint stops; the
+    worker then writes the terminal ``cancelled`` row. Terminal jobs are left
+    alone (``cancel(requested=False)``) instead of being rewritten.
+    """
+    now = utcnow()
+    with transaction(conn):
+        row = conn.execute("SELECT status, meta_json FROM collection_run WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise UnknownJob(f"job {job_id} not found")
+        status = row["status"]
+        if status in TERMINAL_STATUSES:
+            return {"job_id": job_id, "status": status, "cancel_requested": False}
+        meta = json.loads(row["meta_json"] or "{}")
+        meta["cancel_requested_at"] = now
+        if status == QUEUED:
+            conn.execute(
+                "UPDATE collection_run SET status = 'cancelled', finished_at = ?, error = ?, meta_json = ? "
+                "WHERE id = ?",
+                (now, "cancelled before the job started", json.dumps(meta, ensure_ascii=False), job_id),
+            )
+            return {"job_id": job_id, "status": "cancelled", "cancel_requested": True}
+        # running: revoke ownership so the worker can no longer finalize as success.
+        conn.execute(
+            "UPDATE collection_run SET status = 'cancelling', worker_id = NULL, meta_json = ? WHERE id = ?",
+            (json.dumps(meta, ensure_ascii=False), job_id),
+        )
+        return {"job_id": job_id, "status": "cancelling", "cancel_requested": True}
+
+
+class JobRunner:
+    """Bounded background worker pool over local SQLite jobs."""
+
+    def __init__(
+        self,
+        db_path: str,
+        adapter_factory: Callable[[], SourceAdapter],
+        *,
+        max_concurrency: int = 2,
+        job_timeout: float = 30.0,
+        max_queue: int = 32,
+        max_jobs_per_submitter: int = 16,
+        poll_interval: float = 0.02,
+    ) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
+        if job_timeout <= 0:
+            raise ValueError("job_timeout must be positive")
+        if max_queue < 1:
+            raise ValueError("max_queue must be at least 1")
+        if max_jobs_per_submitter < 1:
+            raise ValueError("max_jobs_per_submitter must be at least 1")
+        if poll_interval <= 0:
+            raise ValueError("poll_interval must be positive")
+        self.db_path = db_path
+        self.adapter_factory = adapter_factory
+        self.max_concurrency = max_concurrency
+        self.job_timeout = float(job_timeout)
+        self.max_queue = max_queue
+        self.max_jobs_per_submitter = max_jobs_per_submitter
+        self.poll_interval = poll_interval
+        self.worker_id = f"worker-{uuid.uuid4().hex[:8]}"
+
+        self._cond = threading.Condition()
+        self._pending: list[tuple[int, threading.Event]] = []
+        self._threads: list[threading.Thread] = []
+        self._running: set[int] = set()
+        self._started = False
+        self._stopped = False
+        self._active = 0
+
+        init_conn = self._connect()
+        try:
+            init_conn.executescript(
+                "CREATE INDEX IF NOT EXISTS idx_run_status ON collection_run(status, id);"
+            )
+        finally:
+            init_conn.close()
+
+    # ------------------------------------------------------------ plumbing
+    def _connect(self) -> sqlite3.Connection:
+        conn = connect(self.db_path)
+        init_db(conn)
+        return conn
+
+    def start(self) -> None:
+        with self._cond:
+            if self._started or self._stopped:
+                return
+            self._started = True
+            conn = self._connect()
+            try:
+                queued_ids = [
+                    int(row[0])
+                    for row in conn.execute(
+                        "SELECT id FROM collection_run WHERE status = 'queued' ORDER BY id"
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+            already_pending = {job_id for job_id, _ in self._pending}
+            self._pending.extend(
+                (job_id, threading.Event())
+                for job_id in queued_ids
+                if job_id not in already_pending
+            )
+            for n in range(self.max_concurrency):
+                thread = threading.Thread(
+                    target=self._worker_loop, name=f"agents-tiktok-{self.worker_id}-{n}", daemon=True
+                )
+                self._threads.append(thread)
+                thread.start()
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        """Stop accepting work and stop idle workers; running jobs are not killed."""
+        with self._cond:
+            self._stopped = True
+            self._started = False
+            self._pending.clear()
+            self._cond.notify_all()
+        for thread in self._threads:
+            thread.join(timeout=timeout)
+        self._threads.clear()
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending and not self._stopped:
+                    self._cond.wait()
+                if self._stopped:
+                    return
+                job_id, cancel_event = self._pending.pop(0)
+                self._active += 1
+                self._running.add(job_id)
+            try:
+                self._execute(job_id, cancel_event)
+            finally:
+                with self._cond:
+                    self._active -= 1
+                    self._running.discard(job_id)
+                    self._cond.notify_all()
+
+    def wait_idle(self, timeout: float = 10.0) -> bool:
+        """Block until no queued-and-dispatched job is running (tests/lifecycle)."""
+        with self._cond:
+            return self._cond.wait_for(lambda: not self._pending and self._active == 0, timeout=timeout)
+
+    # ------------------------------------------------------------- public
+    def enqueue(
+        self,
+        *,
+        query: str,
+        profile: str = "quick",
+        source: str = "fixture",
+        submitter: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> EnqueuedJob:
+        """Create a ``queued`` run row and wake a worker. Returns immediately."""
+        if not query or not query.strip():
+            raise ValueError("query must be a non-empty string")
+        if profile not in SEARCH_PROFILES:
+            raise ValueError(f"profile must be one of {sorted(SEARCH_PROFILES)}")
+        self.start()
+        conn = self._connect()
+        try:
+            job_meta = {
+                "execution": "background",
+                "submitter": submitter,
+                "job_timeout_seconds": self.job_timeout,
+                "source": source,
+            }
+            job_meta.update(meta or {})
+            snap = utcnow()
+            with transaction(conn):
+                queued, submitter_active = self._queue_depths(conn, submitter)
+                if submitter is not None and submitter_active >= self.max_jobs_per_submitter:
+                    raise JobQueueFull(
+                        f"submitter {submitter!r} already has {submitter_active} active jobs "
+                        f"(limit {self.max_jobs_per_submitter})"
+                    )
+                if queued >= self.max_queue:
+                    raise JobQueueFull(
+                        f"queue is full ({queued}/{self.max_queue} queued jobs); retry when a job finishes"
+                    )
+                cur = conn.execute(
+                    "INSERT INTO collection_run(source, query, profile, status, started_at, queued_at, "
+                    "meta_json) VALUES (?, ?, ?, 'queued', ?, ?, ?)",
+                    (source, query.strip(), profile, snap, snap, json.dumps(job_meta, ensure_ascii=False)),
+                )
+                if cur.lastrowid is None:  # pragma: no cover - sqlite always returns a rowid here
+                    raise RuntimeError("failed to allocate a job id")
+                job_id = int(cur.lastrowid)
+        finally:
+            conn.close()
+        with self._cond:
+            self._pending.append((job_id, threading.Event()))
+            self._cond.notify()
+        return EnqueuedJob(job_id, QUEUED)
+
+    def _queue_depths(self, conn: sqlite3.Connection, submitter: str | None) -> tuple[int, int]:
+        queued = int(
+            conn.execute("SELECT COUNT(*) FROM collection_run WHERE status = 'queued'").fetchone()[0]
+        )
+        submitter_active = 0
+        if submitter is not None:
+            for row in conn.execute(
+                "SELECT meta_json FROM collection_run WHERE status IN ('queued','running','cancelling')"
+            ).fetchall():
+                if json.loads(row["meta_json"] or "{}").get("submitter") == submitter:
+                    submitter_active += 1
+        return queued, submitter_active
+
+    def status(self, job_id: int) -> dict[str, Any]:
+        """Snapshot: persisted status plus runner progress for this job."""
+        conn = self._connect()
+        try:
+            run = Repository(conn).get_run(job_id)
+            if run is None:
+                raise UnknownJob(f"job {job_id} not found")
+            active = self._is_dispatched(job_id)
+            return {
+                "job_id": job_id,
+                "status": run["status"],
+                "terminal": run["status"] in TERMINAL_STATUSES,
+                "dispatched_to_this_runner": active,
+                "worker_id": run["worker_id"],
+                "pages_fetched": run["pages_fetched"],
+                "progress": {
+                    "batches_seen": run["meta"].get("batches_seen", 0),
+                    "batches_committed": run["meta"].get("batches_committed", 0),
+                },
+                "error": run["error"],
+                "queued_at": run["queued_at"],
+                "started_at": run["started_at"],
+                "finished_at": run["finished_at"],
+                "heartbeat_at": run["heartbeat_at"],
+                "execution": "background",
+                "limits": {"job_timeout_seconds": self.job_timeout, "max_concurrency": self.max_concurrency},
+            }
+        finally:
+            conn.close()
+
+    def cancel(self, job_id: int) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            return cancel_job(conn, job_id)
+        finally:
+            conn.close()
+
+    def shutdown(self, *, drain: bool = True, timeout: float = 10.0) -> None:
+        """Cancel unfinished jobs and stop workers (used on server shutdown)."""
+        conn = self._connect()
+        try:
+            for row in conn.execute(
+                "SELECT id FROM collection_run WHERE status IN ('queued','running')"
+            ).fetchall():
+                cancel_job(conn, int(row["id"]))
+        finally:
+            conn.close()
+        when = None
+        if drain:
+            self.wait_idle(timeout=timeout)
+            when = timeout
+        self.stop(timeout=when if when is not None else 5.0)
+
+    # ------------------------------------------------------------- worker
+    def _is_dispatched(self, job_id: int) -> bool:
+        with self._cond:
+            return job_id in self._running or any(jid == job_id for jid, _ in self._pending)
+
+    def _execute(self, job_id: int, cancel_event: threading.Event) -> None:
+        conn = self._connect()
+        try:
+            if not claim_job(conn, job_id, self.worker_id):
+                return  # cancelled while queued, or claimed by another runner
+            if cancel_event.is_set():
+                self._finalize(conn, job_id, "cancelled", error="cancelled before collection started")
+                return
+
+            started = utcnow()
+            query = self._query(conn, job_id)
+            profile = self._profile(conn, job_id)
+            outcome_holder: dict[str, Any] = {}
+
+            def work() -> None:
+                job_conn = self._connect()
+                try:
+                    outcome_holder["outcome"] = run_job(
+                        job_conn,
+                        self.adapter_factory(),
+                        query=query,
+                        profile=profile,
+                        run_id=job_id,
+                        cancelled=lambda: not owns_job(job_conn, job_id, self.worker_id),
+                    )
+                except Exception as exc:  # noqa: BLE001 - report worker/factory failures
+                    outcome_holder["error"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    job_conn.close()
+
+            thread = threading.Thread(target=work, name=f"job-{job_id}", daemon=True)
+            thread.start()
+            deadline = time.monotonic() + self.job_timeout
+            while thread.is_alive():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                thread.join(timeout=min(self.poll_interval, remaining))
+                if thread.is_alive():
+                    heartbeat(conn, job_id, self.worker_id)
+
+            if thread.is_alive():
+                # Python cannot terminate a blocked adapter thread. Persist a
+                # timeout now, revoke ownership, then keep this worker slot
+                # occupied until the thread exits. That bounds stuck threads to
+                # max_concurrency rather than spawning replacements forever.
+                self._fail_or_cancel(
+                    conn,
+                    job_id,
+                    error=f"timed out after {self.job_timeout:g}s",
+                    extra_meta={"timeout_seconds": self.job_timeout, "started_at": started},
+                )
+                thread.join()
+                return
+
+            if "error" in outcome_holder:
+                self._fail_or_cancel(conn, job_id, error=outcome_holder["error"])
+                return
+            outcome: JobOutcome = outcome_holder["outcome"]
+            row = conn.execute(
+                "SELECT status, worker_id FROM collection_run WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is not None and row["status"] == "cancelling":
+                self._finalize(
+                    conn,
+                    job_id,
+                    "cancelled",
+                    error=outcome.error or "cancelled by request",
+                    keep_outcome=outcome,
+                )
+            elif row is not None and row["worker_id"] == self.worker_id:
+                # run_job has already persisted its outcome. Release the worker
+                # token without changing terminal status or losing its metadata.
+                self._mark_success(conn, job_id, outcome)
+        except Exception as exc:  # noqa: BLE001 - a broken job must not kill the worker
+            self._fail_or_cancel(conn, job_id, error=f"{type(exc).__name__}: {exc}")
+        finally:
+            conn.close()
+
+    def _query(self, conn: sqlite3.Connection, job_id: int) -> str:
+        return str(conn.execute("SELECT query FROM collection_run WHERE id = ?", (job_id,)).fetchone()[0])
+
+    def _profile(self, conn: sqlite3.Connection, job_id: int) -> str:
+        return str(conn.execute("SELECT profile FROM collection_run WHERE id = ?", (job_id,)).fetchone()[0])
+
+    def _mark_success(self, conn: sqlite3.Connection, job_id: int, outcome: JobOutcome) -> None:
+        run = Repository(conn).get_run(job_id) or {}
+        meta = dict(run.get("meta") or {})
+        meta.update(
+            {
+                "batches": run.get("meta", {}).get("batches", 0),
+                "stats": outcome.stats.as_dict(),
+                "execution": "background",
+                "worker_id": self.worker_id,
+            }
+        )
+        with transaction(conn):
+            conn.execute(
+                "UPDATE collection_run SET status = ?, finished_at = ?, worker_id = NULL, heartbeat_at = ?, "
+                "error = ?, meta_json = ? WHERE id = ? AND worker_id = ?",
+                (
+                    outcome.status,
+                    utcnow(),
+                    utcnow(),
+                    outcome.error,
+                    json.dumps(meta, ensure_ascii=False),
+                    job_id,
+                    self.worker_id,
+                ),
+            )
+
+    def _fail_or_cancel(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        *,
+        error: str,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> None:
+        """Fail only while owned; a concurrent cancellation takes precedence."""
+        finalized = self._finalize(
+            conn, job_id, "failed", error=error, extra_meta=extra_meta
+        )
+        if not finalized:
+            self._finalize(conn, job_id, "cancelled", error="cancelled by request")
+
+    def _finalize(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        status: str,
+        *,
+        error: str,
+        extra_meta: dict[str, Any] | None = None,
+        keep_outcome: JobOutcome | None = None,
+    ) -> bool:
+        """Atomically finalize an owned job without overwriting terminal state."""
+        if status not in {"cancelled", "failed"}:
+            raise ValueError(f"unexpected finalize status: {status}")
+        with transaction(conn):
+            row = conn.execute(
+                "SELECT status, worker_id, meta_json, pages_fetched FROM collection_run WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if status == "failed":
+                allowed = row["status"] == "running" and row["worker_id"] == self.worker_id
+            else:
+                allowed = (
+                    row["status"] in {"running", "cancelling"}
+                    and row["worker_id"] in {self.worker_id, None}
+                )
+            if not allowed:
+                return False
+
+            meta = json.loads(row["meta_json"] or "{}")
+            meta.update({"execution": "background", "finalized_by": self.worker_id})
+            pages = int(row["pages_fetched"])
+            if keep_outcome is not None:
+                meta["stats"] = keep_outcome.stats.as_dict()
+                pages = keep_outcome.pages_fetched
+            meta.update(extra_meta or {})
+            cur = conn.execute(
+                "UPDATE collection_run SET status = ?, finished_at = ?, pages_fetched = ?, "
+                "error = ?, meta_json = ?, worker_id = NULL WHERE id = ?",
+                (
+                    status,
+                    utcnow(),
+                    pages,
+                    error,
+                    json.dumps(meta, ensure_ascii=False),
+                    job_id,
+                ),
+            )
+            return cur.rowcount == 1
+
+
+__all__ = [
+    "ALL_STATUSES",
+    "BatchCheckpoint",
+    "EnqueuedJob",
+    "EXECUTION_NOTE",
+    "JobCancelled",
+    "JobQueueFull",
+    "JobRunner",
+    "LIVE_EXECUTION_NOTE",
+    "QUEUED",
+    "RUNNING",
+    "TERMINAL_STATUSES",
+    "UnknownJob",
+    "cancel_job",
+    "claim_job",
+    "heartbeat",
+    "owns_job",
+]

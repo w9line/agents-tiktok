@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -25,13 +25,19 @@ CREATE TABLE IF NOT EXISTS collection_run (
     source        TEXT NOT NULL,
     query         TEXT NOT NULL,
     profile       TEXT NOT NULL,
-    status        TEXT NOT NULL CHECK (status IN ('running','succeeded','failed','partial')),
+    status        TEXT NOT NULL CHECK (status IN
+                  ('running','succeeded','failed','partial','queued','cancelling','cancelled')),
     started_at    TEXT NOT NULL,
     finished_at   TEXT,
     pages_fetched INTEGER NOT NULL DEFAULT 0,
     error         TEXT,
-    meta_json     TEXT NOT NULL DEFAULT '{}'
+    meta_json     TEXT NOT NULL DEFAULT '{}',
+    worker_id     TEXT,
+    queued_at     TEXT,
+    heartbeat_at  TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_run_status ON collection_run(status, id);
 
 CREATE TABLE IF NOT EXISTS video (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -124,11 +130,56 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
+    _migrate_run_table(conn)
     conn.execute(
         "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (str(SCHEMA_VERSION),),
     )
+
+
+def _migrate_run_table(conn: sqlite3.Connection) -> None:
+    """Rebuild the v1 run table with async statuses while preserving all rows.
+
+    SQLite cannot alter a CHECK constraint. Copy the original columns plus the
+    new nullable worker fields, preserving run IDs referenced by evidence/finding.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(collection_run)").fetchall()}
+    create_sql_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='collection_run'"
+    ).fetchone()
+    legacy_check = create_sql_row is not None and "'queued'" not in (create_sql_row[0] or "")
+    added = [name for name in ("worker_id", "queued_at", "heartbeat_at") if name not in columns]
+    for name in added:
+        conn.execute(f"ALTER TABLE collection_run ADD COLUMN {name} TEXT")
+    if legacy_check:
+        names = (
+            "id, source, query, profile, status, started_at, finished_at, pages_fetched, "
+            "error, meta_json, worker_id, queued_at, heartbeat_at"
+        )
+        conn.execute("DROP INDEX IF EXISTS idx_run_status")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.executescript(
+                "BEGIN IMMEDIATE;\n"
+                "CREATE TABLE collection_run_new (\n"
+                " id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, query TEXT NOT NULL,\n"
+                " profile TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN\n"
+                " ('running','succeeded','failed','partial','queued','cancelling','cancelled')),\n"
+                " started_at TEXT NOT NULL, finished_at TEXT, pages_fetched INTEGER NOT NULL DEFAULT 0,\n"
+                " error TEXT, meta_json TEXT NOT NULL DEFAULT '{}', worker_id TEXT, queued_at TEXT,\n"
+                " heartbeat_at TEXT\n"
+                ");\n"
+                f"INSERT INTO collection_run_new ({names}) SELECT {names} FROM collection_run;\n"
+                "DROP TABLE collection_run;\n"
+                "ALTER TABLE collection_run_new RENAME TO collection_run;\n"
+                "CREATE INDEX idx_run_status ON collection_run(status, id);\n"
+                "COMMIT;\n"
+            )
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+    else:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_run_status ON collection_run(status, id)")
 
 
 class transaction:

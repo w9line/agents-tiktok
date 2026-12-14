@@ -7,6 +7,7 @@
     runs: [], findings: [], selectedRun: null, requestSeq: 0,
     graphNodes: [], graphEdges: [], nodeById: new Map(), edgeById: new Map(),
     selectedNode: null, zoom: 1, panX: 0, panY: 0, drag: null, dragged: false,
+    monitoringJobs: new Set(),
   };
 
   function element(tag, text, className) {
@@ -231,6 +232,24 @@
     const summary = element("p", undefined, "task-note");
     summary.append(chip(run.status || "unknown", run.status || "unknown"), document.createTextNode(`  ${run.query || "(no query)"} · ${run.profile || "profile unknown"} · ${run.pages_fetched ?? 0} pages`));
     box.append(summary);
+    const jobStatus = payload.job && payload.job.status;
+    if (jobStatus === "queued" || jobStatus === "running") {
+      const actions = element("div", undefined, "task-actions");
+      const cancel = element("button", "Cancel job", "btn btn-ghost");
+      cancel.type = "button";
+      cancel.addEventListener("click", async () => {
+        cancel.disabled = true;
+        try {
+          await api(`/jobs/${run.id}`, { method: "DELETE" });
+          await selectRun(run.id);
+        } catch (error) {
+          cancel.disabled = false;
+          setBlock("#task-state", "Could not cancel job", endpointNote(error, `/api/jobs/${run.id}`), "error");
+        }
+      });
+      actions.append(cancel);
+      box.append(actions);
+    }
     if (run.error) {
       const alert = element("div", undefined, "notice");
       alert.dataset.kind = run.status === "partial" ? "partial" : "failed";
@@ -722,6 +741,33 @@
     drawGraph();
   }
 
+  async function monitorJob(jobId) {
+    const id = Number(jobId);
+    if (state.monitoringJobs.has(id)) return;
+    state.monitoringJobs.add(id);
+    try {
+      while (true) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        const report = await api(`/jobs/${id}`);
+        if (state.selectedRun === id) renderTask(report);
+        await loadRuns();
+        if (report.job && report.job.terminal) {
+          if (state.selectedRun === id) await selectRun(id);
+          const msg = $("#form-message");
+          msg.dataset.kind = report.job.status === "succeeded" ? "ok" : "error";
+          msg.textContent = `Job #${id} finished: ${report.job.status}.`;
+          return;
+        }
+      }
+    } catch (error) {
+      const msg = $("#form-message");
+      msg.dataset.kind = "error";
+      msg.textContent = endpointNote(error, `/api/jobs/${id}`);
+    } finally {
+      state.monitoringJobs.delete(id);
+    }
+  }
+
   async function submitJob(event) {
     event.preventDefault();
     const query = $("#query").value.trim();
@@ -736,13 +782,17 @@
     }
     button.disabled = true;
     msg.dataset.kind = "";
-    msg.textContent = "POST /api/jobs · waiting for the configured source adapter…";
+    msg.textContent = "POST /api/jobs · enqueue using the configured source adapter…";
     try {
       const result = await api("/jobs", { method: "POST", body: JSON.stringify({ query, profile }) });
+      const jobId = Number(result.job_id);
       msg.dataset.kind = "ok";
-      msg.textContent = `Task response: run #${result.run_id} · ${result.status || "accepted"}. Reloading register.`;
+      msg.textContent = `Task queued: job #${jobId} · ${result.status || "queued"}.`;
       await Promise.all([loadRuns(), loadFindings(), loadHealth()]);
-      if (result.run_id) await selectRun(result.run_id);
+      if (jobId) {
+        await selectRun(jobId);
+        void monitorJob(jobId);
+      }
       $("#query").value = "";
     } catch (error) {
       msg.dataset.kind = "error";
@@ -754,7 +804,13 @@
 
   async function refreshAll() {
     await Promise.all([loadHealth(), loadRuns(), loadFindings()]);
-    if (state.selectedRun !== null) await selectRun(state.selectedRun);
+    if (state.selectedRun !== null) {
+      await selectRun(state.selectedRun);
+      const selected = state.runs.find((run) => Number(run.id) === Number(state.selectedRun));
+      if (selected && (selected.status === "queued" || selected.status === "running")) {
+        void monitorJob(selected.id);
+      }
+    }
   }
 
   function init() {

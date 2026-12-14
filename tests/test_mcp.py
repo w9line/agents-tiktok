@@ -1,4 +1,4 @@
-"""MCP stdio integration tests using only the bundled local fixture."""
+"""MCP stdio protocol checks; collection itself is covered in async lifecycle tests."""
 
 from __future__ import annotations
 
@@ -23,26 +23,38 @@ def _call(request_id: int, name: str, arguments: dict) -> dict:
     return _request(request_id, "tools/call", {"name": name, "arguments": arguments})
 
 
-def test_mcp_stdio_end_to_end(tmp_path: Path, fixture_path: Path):
+def test_mcp_stdio_enqueues_background_fixture_job(tmp_path: Path, fixture_path: Path):
     db_path = tmp_path / "mcp.sqlite3"
     messages = [
-        _request(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                    "clientInfo": {"name": "integration-test", "version": "1"}}),
+        _request(
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "integration-test", "version": "1"},
+            },
+        ),
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         _request(2, "tools/list"),
         _call(3, "start_search", {"query": "delivery app", "profile": "wide"}),
-        _call(4, "get_job_status", {"job_id": 1}),
-        _call(5, "get_job_results", {"job_id": 1}),
-        _call(6, "get_corpus", {"query": "Kazan", "limit": 10}),
-        _call(7, "get_evidence", {"object_type": "video", "object_id": 1}),
-        _call(8, "get_job_status", {"job_id": 999}),
+        _call(4, "get_job_status", {"job_id": 999}),
     ]
     payload = "".join(json.dumps(message, ensure_ascii=False) + "\n" for message in messages)
     env = os.environ.copy()
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     completed = subprocess.run(
-        [sys.executable, "-m", "agents_tiktok", "--db", str(db_path), "mcp", "--fixture", str(fixture_path)],
+        [
+            sys.executable,
+            "-m",
+            "agents_tiktok",
+            "--db",
+            str(db_path),
+            "mcp",
+            "--fixture",
+            str(fixture_path),
+        ],
         input=payload,
         capture_output=True,
         text=True,
@@ -53,53 +65,44 @@ def test_mcp_stdio_end_to_end(tmp_path: Path, fixture_path: Path):
     assert completed.returncode == 0, completed.stderr
     assert completed.stderr == ""
     replies = [json.loads(line) for line in completed.stdout.splitlines()]
-    assert [reply["id"] for reply in replies] == list(range(1, 9))
+    assert [reply["id"] for reply in replies] == [1, 2, 3, 4]
     by_id = {reply["id"]: reply["result"] for reply in replies if "result" in reply}
 
     initialization = by_id[1]
     assert initialization["protocolVersion"] == "2025-06-18"
     assert initialization["capabilities"] == {"tools": {}}
+    assert "background" in initialization["instructions"]
 
     tools = by_id[2]["tools"]
     assert {tool["name"] for tool in tools} == {
-        "start_search", "get_job_status", "get_job_results", "get_corpus", "get_evidence"
+        "start_search",
+        "get_job_status",
+        "cancel_job",
+        "get_job_results",
+        "get_corpus",
+        "get_evidence",
     }
-    assert "synchronous" in next(tool["description"] for tool in tools if tool["name"] == "start_search")
+    assert "return immediately" in next(
+        tool["description"] for tool in tools if tool["name"] == "start_search"
+    )
 
     started = by_id[3]["structuredContent"]
-    assert started["run"]["status"] == "succeeded"
-    assert started["execution"] == "synchronous"
+    assert started["job_id"] == 1
+    assert started["status"] == "queued"
+    assert started["execution"] == "background"
     assert "not from live TikTok" in started["note"]
+    assert "run" not in started
 
-    status = by_id[4]["structuredContent"]
-    assert status["run"]["query"] == "delivery app"
-    assert status["run"]["pages_fetched"] == 2
-    assert "not a claim of complete" in status["coverage_note"]
+    assert by_id[4]["isError"] is True
+    assert "job 999 not found" in by_id[4]["structuredContent"]["error"]
 
-    results = by_id[5]["structuredContent"]
-    assert results["run_id"] == 1
-    assert len(results["videos"]) == 3
-    assert results["videos"][0]["evidence_ids"]
-    assert len(results["videos"][0]["comments"]) == 2
-
-    corpus = by_id[6]["structuredContent"]
-    assert corpus["counts"]["video"] == 3
-    assert corpus["matching_comments"][0]["text"] == "Works fine in Kazan"
-    assert corpus["coverage_note"]
-
-    evidence = by_id[7]["structuredContent"]
-    assert evidence["object_type"] == "video"
-    assert evidence["evidence"][0]["source_url"].startswith("https://www.tiktok.com/")
-
-    assert by_id[8]["isError"] is True
-    assert "job 999 not found" in by_id[8]["structuredContent"]["error"]
-
-    # Verify the subprocess persisted real records, beyond its in-protocol reply.
     conn = connect(db_path)
     try:
         init_db(conn)
-        assert Repository(conn).counts()["video"] == 3
-        assert Repository(conn).counts()["evidence"] == 6
+        run = Repository(conn).get_run(1)
+        assert run is not None
+        assert run["query"] == "delivery app"
+        assert run["meta"]["execution"] == "background"
     finally:
         conn.close()
 

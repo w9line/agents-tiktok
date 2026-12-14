@@ -22,12 +22,12 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | SQLite schema with `collection_run`, `video`, `comment`, `evidence`, `finding` | implemented |
 | Transactional batch ingest and deduplication | implemented + tested |
 | Evidence rows with source URL, quote, locator, capture time | implemented + tested |
-| Bounded job profiles (quick / wide / very_deep) and HTTP API | implemented + tested |
+| Bounded job profiles (quick / wide / very_deep) and HTTP API | implemented + tested; requests enqueue background jobs |
 | Bounded live comment/reply collection for a supplied video ID | implemented; unofficial endpoints, incomplete coverage is possible |
 | Search-index video discovery (Bing, DuckDuckGo) | implemented; bounded; challenges/errors are unavailable, never success |
 | Optional Tokscrape browser search and top-level comments | implemented; bounded live route with recorded errors/coverage |
 | Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; `--live` uses browser then search-index fallback |
-| MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested; fixture-backed and synchronous |
+| MCP stdio tools: async start, job status/cancel/results, corpus, evidence | implemented + tested; fixture-backed, not live TikTok search |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
@@ -71,12 +71,17 @@ uv pip install -e '.[dev]' --python .venv/bin/python
 .venv/bin/python -m agents_tiktok discover "delivery app" \
     --backend bing --backend duckduckgo --limit 10 --timeout 12
 
-# serve the fixture-backed API
+# serve the fixture-backed API (or replace --fixture with --live)
 .venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 serve \
     --port 8080 --fixture tests/fixtures/tiktok_search.json
 
+# enqueue fixture-backed job; returns immediately with job_id/status
 curl -s -X POST localhost:8080/jobs -d '{"query":"delivery app","profile":"wide"}'
+# poll the returned job_id (for example 1) until job.terminal is true
+curl -s localhost:8080/jobs/1 | jq .job
 curl -s localhost:8080/jobs/1/results | jq .
+# request cooperative cancellation while it is queued or running
+curl -s -X DELETE localhost:8080/jobs/1
 
 # launch the MCP stdio server from a local fixture (for an MCP client)
 .venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 \
@@ -90,10 +95,12 @@ return incomplete data. Network traffic may use the explicitly configured
 proxy or standard proxy environment.
 
 The MCP server implements JSON-RPC 2.0 over newline-delimited stdio and exposes
-`start_search`, `get_job_status`, `get_job_results`, `get_corpus`, and
-`get_evidence`. `start_search` calls the fixture-backed job runner synchronously;
-it does not enqueue background work. MCP remains fixture-backed; the CLI and
-HTTP `serve` can opt into bounded browser collection.
+`start_search`, `get_job_status`, `cancel_job`, `get_job_results`, `get_corpus`,
+and `get_evidence`. `start_search` returns a `job_id` immediately; poll status
+until terminal before relying on results. MCP is fixture-backed. HTTP `POST /jobs`
+also enqueues work; `GET /jobs/<id>` reports lifecycle/status and `DELETE /jobs/<id>`
+requests cooperative cancellation. HTTP `serve --live` can use the same async
+runner with the bounded browser-first/index-fallback adapter.
 
 ## Live browser collection
 
@@ -109,6 +116,10 @@ export TIKTOK_CHROMIUM_PATH=/run/current-system/sw/bin/chromium
 
 .venv/bin/python -m agents_tiktok --db data/live.sqlite3 run \
     "AI router" --live --profile quick --videos 3 --comments 3
+
+# the HTTP API can also enqueue the bounded live browser/index-fallback adapter
+.venv/bin/python -m agents_tiktok --db data/live.sqlite3 serve --port 8080 \
+    --live
 ```
 
 `--proxy`, `--chromium`, `--videos`, `--comments` and `--profile-dir` can also
@@ -140,6 +151,17 @@ The optional adapter depends on [Antoine Paix's Tokscrape](https://github.com/An
 `0.5.1`, which is MIT-licensed. Tokscrape is installed as a pinned third-party
 dependency; its source is not copied or vendored here. See the upstream
 [MIT license](https://github.com/AntoinePaix/tokscrape/blob/v0.5.1/LICENSE).
+The in-process worker pool defaults to 2 concurrent
+jobs, 32 queued jobs, a 30-second per-job deadline, and 16 active jobs per
+submitter when supplied. If a source blocks past its deadline, the job is
+reported failed and its bounded worker slot remains occupied until that call
+returns; Python cannot forcibly terminate a running thread. Cancellation is
+observed at adapter/batch boundaries and already committed corpus data remains.
+
+Async lifecycle support does not itself make search live: the MCP and fixture
+HTTP modes use the local fixture adapter. When `serve --live` is selected, the
+background job uses the configured live browser/index fallback; its result is
+still bounded and may be partial/unavailable, never a completeness claim.
 
 ## Tests
 
@@ -177,8 +199,9 @@ src/agents_tiktok/
   sources.py     fixture adapter + bounded TikTok comment/reply adapter
   discovery.py   public search-index adapters/statuses; re-exports bounded router API
   discovery_router.py  provider-neutral bounded retry/failover and attempt tracing
-  jobs.py        job execution and per-run reports
-  api.py         stdlib HTTP API
+  jobs.py        job execution, cancellation checkpoints and per-run reports
+  async_runner.py bounded in-process queue, workers, status and cancellation
+  api.py         threaded stdlib HTTP API
   mcp_server.py  MCP stdio tools over the same local job/corpus layers
   model_adapters.py  per-comment GigaChat and explicit Jev typed adapters
   __main__.py    CLI

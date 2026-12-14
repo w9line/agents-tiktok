@@ -1,13 +1,16 @@
 """Asynchronous job execution for collection runs.
 
 Jobs are plain rows plus a worker function, so the service works without a
-broker. ``run_job`` is synchronous and testable; the CLI wraps it in a thread.
+broker. ``run_job`` is synchronous and testable; the CLI/HTTP/MCP surfaces may
+run it inline (live fallback path) or hand it to the bounded background runner
+in :mod:`agents_tiktok.async_runner`.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +18,10 @@ from .discovery import DiscoveryError
 from .models import CollectionBatch
 from .repository import IngestStats, Repository
 from .sources import SEARCH_PROFILES, SourceAdapter
+
+
+class JobCancelled(Exception):
+    """Internal signal used to stop a cooperative background job."""
 
 
 @dataclass
@@ -42,18 +49,24 @@ def run_job(
     query: str,
     profile: str = "quick",
     meta: dict[str, Any] | None = None,
+    run_id: int | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> JobOutcome:
     """Execute one search job end to end.
 
     A failing batch does not discard batches already committed: the run is
     marked ``partial`` and the error is recorded. A failure before any batch
     commits marks the run ``failed``.
+
+    ``run_id`` lets a background runner use the already-enqueued collection row,
+    so the job ID is also the evidence/results ID. ``cancelled`` is checked at
+    adapter and batch boundaries; committed batches are retained on cancel.
     """
     if profile not in SEARCH_PROFILES:
         raise ValueError(f"unknown profile: {profile}; expected one of {sorted(SEARCH_PROFILES)}")
 
     repo = Repository(conn)
-    run_id = repo.start_run(adapter.name, query, profile, meta=meta)
+    run_id = run_id if run_id is not None else repo.start_run(adapter.name, query, profile, meta=meta)
     totals = {
         "videos_inserted": 0,
         "videos_updated": 0,
@@ -65,29 +78,57 @@ def run_job(
     }
     pages = 0
     committed_batches = 0
-    errors: list[str] = []
+    error: str | None = None
     batch_errors: list[str] = []
     batch_meta: list[dict[str, Any]] = []
     discovery_reports: list[dict[str, Any]] = []
+    was_cancelled = False
+
+    def check_cancelled() -> bool:
+        return cancelled is not None and cancelled()
 
     try:
+        if check_cancelled():
+            raise JobCancelled("cancelled by request")
         batches: list[CollectionBatch] = adapter.search(query, profile)
+        if check_cancelled():
+            raise JobCancelled("cancelled by request")
     except DiscoveryError as exc:
-        error = f"{type(exc).__name__}: {exc}"
-        repo.finish_run(
-            run_id,
-            "failed",
-            pages_fetched=exc.pages_fetched,
-            error=error,
-            meta={"discovery_router": exc.as_dict()},
-        )
-        return JobOutcome(run_id, "failed", IngestStats(), exc.pages_fetched, error)
+        # Live fallback exhausted every discovery adapter. This is never success
+        # and never a silent zero-result: observed pages are preserved.
+        if check_cancelled():
+            was_cancelled = True
+            error = "cancelled by request"
+            batches = []
+        else:
+            error = f"{type(exc).__name__}: {exc}"
+            repo.finish_run(
+                run_id,
+                "failed",
+                pages_fetched=exc.pages_fetched,
+                error=error,
+                meta={"discovery_router": exc.as_dict()},
+            )
+            return JobOutcome(run_id, "failed", IngestStats(), exc.pages_fetched, error)
+    except JobCancelled as exc:
+        was_cancelled = True
+        error = str(exc)
+        batches = []
     except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
-        error = f"{type(exc).__name__}: {exc}"
-        repo.finish_run(run_id, "failed", error=error)
-        return JobOutcome(run_id, "failed", IngestStats(), 0, error)
+        if check_cancelled():
+            was_cancelled = True
+            error = "cancelled by request"
+            batches = []
+        else:
+            error = f"{type(exc).__name__}: {exc}"
+            repo.finish_run(run_id, "failed", error=error)
+            return JobOutcome(run_id, "failed", IngestStats(), 0, error)
 
     for batch in batches:
+        if check_cancelled():
+            was_cancelled = True
+            error = "cancelled by request; committed batches were kept"
+            break
         # Preserve observed source coverage even when persistence fails; router
         # traces also include pages counted by failed provider attempts.
         pages += batch.pages_fetched
@@ -98,17 +139,28 @@ def run_job(
         discovery_report = batch.meta.get("discovery")
         if isinstance(discovery_report, dict):
             discovery_reports.append(discovery_report)
+        repo.update_progress(
+            run_id,
+            pages_fetched=pages,
+            meta={"batches_seen": len(batch_meta), "batches_committed": committed_batches},
+        )
         try:
             stats = repo.ingest_batch(run_id, batch)
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{type(exc).__name__}: {exc}")
+            error = f"{type(exc).__name__}: {exc}"
             break
         for key, value in stats.as_dict().items():
             totals[key] += value
         committed_batches += 1
+        repo.update_progress(
+            run_id,
+            pages_fetched=pages,
+            meta={"batches_seen": len(batch_meta), "batches_committed": committed_batches},
+        )
 
-    error = "; ".join(errors) or None
-    if error is not None:
+    if was_cancelled:
+        status = "cancelled"
+    elif error is not None:
         status = "partial" if committed_batches else "failed"
     elif batch_errors:
         # A browser/index batch with observed pages and errors is partial, never
@@ -123,6 +175,7 @@ def run_job(
         "profile": profile,
         "batch_meta": batch_meta,
         "batch_errors": batch_errors,
+        "stats": totals,
         # Browser collector names retained for consumers of the live adapter.
         "collection_errors": batch_errors,
         "collection_batches": batch_meta,
