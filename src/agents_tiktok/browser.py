@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .models import CollectionBatch, CommentRecord, VideoRecord, VideoWithComments
+from .scale import ScaleCollectionAdapter, ScalePageSource
 from .sources import SEARCH_PROFILES
 
 TOKSCRAPE_VERSION = "0.5.1"
@@ -97,6 +98,49 @@ def _iso(value: Any) -> str | None:
     return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
+class _TokscrapeScalePageSource(ScalePageSource):
+    """Tokscrape 0.5.1 page transport; one browser is reused for this run."""
+
+    def __init__(self, browser_factory: Callable[[], Any]) -> None:
+        self._browser_factory = browser_factory
+        self._browser: Any | None = None
+
+    async def _get_browser(self) -> Any:
+        if self._browser is None:
+            self._browser = self._browser_factory()
+            await self._browser.start()
+            if await self._browser.is_showing_captcha():
+                raise RuntimeError("TikTok is showing a CAPTCHA; scale collection stopped")
+        return self._browser
+
+    async def search_page(
+        self, query: str, cursor: int, search_id: str | None, count: int
+    ) -> dict[str, Any]:
+        from tokscrape.constants import SEARCH_VIDEOS_API_URL
+
+        params: dict[str, Any] = {"keyword": query, "offset": cursor, "cursor": cursor, "count": count}
+        if search_id:
+            params["search_id"] = search_id
+        return await (await self._get_browser()).request_json(
+            SEARCH_VIDEOS_API_URL, params, from_page="search", retries=0
+        )
+
+    async def comment_page(self, video_id: str, cursor: int, count: int) -> dict[str, Any]:
+        from tokscrape.constants import COMMENTS_API_URL
+
+        return await (await self._get_browser()).request_json(
+            COMMENTS_API_URL,
+            {"aweme_id": video_id, "count": count, "cursor": cursor},
+            from_page="video",
+            retries=0,
+        )
+
+    async def close(self) -> None:
+        if self._browser is not None:
+            await self._browser.close()
+            self._browser = None
+
+
 class TikTokBrowserAdapter:
     """Collect public search results and bounded top-level comments via Tokscrape.
 
@@ -144,6 +188,35 @@ class TikTokBrowserAdapter:
         else:
             raise RuntimeError("TikTokBrowserAdapter.search() cannot run inside an event loop")
         return [asyncio.run(self._search(query, profile))]
+
+    def iter_batches(
+        self,
+        query: str,
+        profile: str,
+        *,
+        checkpoint: dict[str, Any] | None = None,
+        progress_callback: Callable[
+            [dict[str, Any], dict[str, Any], dict[str, int | float]], None
+        ] | None = None,
+    ):
+        """Use page checkpoints for the large profile; preserve legacy small runs."""
+        if profile != "very_deep":
+            yield from self.search(query, profile)
+            return
+        scale = ScaleCollectionAdapter(
+            lambda: _TokscrapeScalePageSource(self._create_browser),
+            min_request_interval=1.0,
+            max_retries=2,
+            retry_base_seconds=1.0,
+            video_cap=self.max_videos,
+            comment_cap_per_video=self.max_comments_per_video,
+        )
+        yield from scale.iter_batches(
+            query,
+            profile,
+            checkpoint=checkpoint,
+            progress_callback=progress_callback,
+        )
 
     def _create_browser(self):
         try:

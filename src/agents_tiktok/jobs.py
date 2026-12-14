@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .db import transaction
 from .discovery import DiscoveryError
 from .model_adapters import (
     ANALYSIS_PROMPT_VERSION,
@@ -27,7 +28,6 @@ from .model_adapters import (
     SystemOneNoulAdapter,
     VideoContext,
 )
-from .models import CollectionBatch
 from .repository import IngestStats, Repository
 from .sources import SEARCH_PROFILES, SourceAdapter
 
@@ -358,21 +358,22 @@ def run_job(
 
     repo = Repository(conn)
     run_id = run_id if run_id is not None else repo.start_run(adapter.name, query, profile, meta=meta)
+    existing_run = repo.get_run(run_id) or {}
+    existing_meta = existing_run.get("meta", {})
+    previous_stats = existing_meta.get("ingest_stats", {})
     totals = {
-        "videos_inserted": 0,
-        "videos_updated": 0,
-        "videos_unchanged": 0,
-        "comments_inserted": 0,
-        "comments_updated": 0,
-        "comments_unchanged": 0,
-        "evidence_created": 0,
+        key: int(previous_stats.get(key, 0))
+        for key in (
+            "videos_inserted", "videos_updated", "videos_unchanged",
+            "comments_inserted", "comments_updated", "comments_unchanged", "evidence_created",
+        )
     }
-    pages = 0
-    committed_batches = 0
+    pages = int(existing_run.get("pages_fetched", 0))
+    committed_batches = int(existing_meta.get("batches_committed", existing_meta.get("batches", 0)))
     error: str | None = None
-    batch_errors: list[str] = []
-    batch_meta: list[dict[str, Any]] = []
-    discovery_reports: list[dict[str, Any]] = []
+    batch_errors: list[str] = list(existing_meta.get("batch_errors", []))
+    batch_meta: list[dict[str, Any]] = list(existing_meta.get("batch_meta", []))
+    discovery_reports: list[dict[str, Any]] = list(existing_meta.get("discovery_reports", []))
     query_expansion_reports: list[dict[str, Any]] = []
     was_cancelled = False
     analyzed_comment_ids: set[int] = set()
@@ -396,15 +397,46 @@ def run_job(
             meta={"query_expansion_progress": progress},
         )
 
-    batches: list[CollectionBatch] = []
+    def persist_scale_attempt(
+        checkpoint: dict[str, Any],
+        request_info: dict[str, Any],
+        limits: dict[str, int | float],
+    ) -> None:
+        repo.update_progress(
+            run_id,
+            pages_fetched=pages,
+            meta={
+                "scale_checkpoint": checkpoint,
+                "scale_limits": limits,
+                "scale_progress": {
+                    "videos_discovered": checkpoint.get("total_videos", 0),
+                    "comments_collected": checkpoint.get("total_comments", 0),
+                    "api_pages": checkpoint.get("api_pages", 0),
+                    "api_attempts": checkpoint.get("api_attempts", 0),
+                },
+                "scale_request_in_flight": request_info,
+            },
+        )
+
+    scale_checkpoint = existing_meta.get("scale_checkpoint")
+    batches: Any = []
     try:
         if check_cancelled():
             raise JobCancelled("cancelled by request")
-        search_with_progress: Any = getattr(adapter, "search_with_progress", None)
-        if callable(search_with_progress):
-            batches = list(search_with_progress(query, profile, progress_callback=report_search_progress))
+        iterator_factory: Any = getattr(adapter, "iter_batches", None)
+        if callable(iterator_factory):
+            batches = iterator_factory(
+                query,
+                profile,
+                checkpoint=scale_checkpoint,
+                progress_callback=persist_scale_attempt,
+            )
         else:
-            batches = adapter.search(query, profile)
+            search_with_progress: Any = getattr(adapter, "search_with_progress", None)
+            if callable(search_with_progress):
+                batches = list(search_with_progress(query, profile, progress_callback=report_search_progress))
+            else:
+                batches = adapter.search(query, profile)
         if check_cancelled():
             raise JobCancelled("cancelled by request")
     except DiscoveryError as exc:
@@ -439,7 +471,43 @@ def run_job(
             repo.finish_run(run_id, "failed", error=error)
             return JobOutcome(run_id, "failed", IngestStats(), 0, error)
 
-    for batch in batches:
+    iterator = iter(batches)
+    while True:
+        try:
+            batch = next(iterator)
+        except StopIteration:
+            break
+        except DiscoveryError as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            pages += exc.pages_fetched
+            repo.update_progress(run_id, pages_fetched=pages, meta={"discovery_router": exc.as_dict()})
+            break
+        except Exception as exc:  # noqa: BLE001 - page-source failures preserve prior commits
+            failed_checkpoint = getattr(exc, "scale_checkpoint", None)
+            if isinstance(failed_checkpoint, dict):
+                repo.update_progress(
+                    run_id,
+                    pages_fetched=pages,
+                    meta={
+                        "scale_checkpoint": failed_checkpoint,
+                        "scale_limits": getattr(exc, "scale_limits", {}),
+                        "scale_progress": {
+                            "videos_discovered": failed_checkpoint.get("total_videos", 0),
+                            "comments_collected": failed_checkpoint.get("total_comments", 0),
+                            "api_pages": failed_checkpoint.get("api_pages", 0),
+                            "api_attempts": failed_checkpoint.get("api_attempts", 0),
+                        },
+                        "scale_last_failed_page": getattr(exc, "scale_failed_page", {}),
+                        "scale_last_error": str(exc)[:500],
+                        "scale_request_in_flight": None,
+                    },
+                )
+            if check_cancelled():
+                was_cancelled = True
+                error = "cancelled by request; committed batches were kept"
+            else:
+                error = f"{type(exc).__name__}: {exc}"
+            break
         if check_cancelled():
             was_cancelled = True
             error = "cancelled by request; committed batches were kept"
@@ -453,24 +521,35 @@ def run_job(
         query_expansion_report = batch_metadata.pop("query_expansion", None)
         if isinstance(query_expansion_report, dict):
             query_expansion_reports.append(query_expansion_report)
-        batch_meta.append(batch_metadata)
+        stored_batch_meta = {key: value for key, value in batch.meta.items() if key != "scale_checkpoint"}
+        batch_meta.append(stored_batch_meta)
         batch_errors.extend(batch.errors)
         discovery_report = batch.meta.get("discovery")
         if isinstance(discovery_report, dict):
             discovery_reports.append(discovery_report)
-        repo.update_progress(
-            run_id,
-            pages_fetched=pages,
-            meta={"batches_seen": len(batch_meta), "batches_committed": committed_batches},
-        )
         try:
-            stats = repo.ingest_batch(run_id, batch)
+            with transaction(conn):
+                stats = repo.ingest_batch(run_id, batch)
+                for key, value in stats.as_dict().items():
+                    totals[key] += value
+                committed_batches += 1
+                progress_meta: dict[str, Any] = {
+                    "batches_seen": len(batch_meta),
+                    "batches_committed": committed_batches,
+                    "ingest_stats": dict(totals),
+                    "batch_meta": batch_meta,
+                    "batch_errors": batch_errors,
+                    "scale_request_in_flight": None,
+                }
+                if isinstance(batch.meta.get("scale_checkpoint"), dict):
+                    progress_meta["scale_checkpoint"] = batch.meta["scale_checkpoint"]
+                    progress_meta["scale_progress"] = batch.meta.get("progress", {})
+                    progress_meta["scale_limits"] = batch.meta.get("limits", {})
+                    progress_meta["scale_stop_reason"] = batch.meta.get("stop_reason")
+                repo.update_progress(run_id, pages_fetched=pages, meta=progress_meta)
         except Exception as exc:  # noqa: BLE001
             error = f"{type(exc).__name__}: {exc}"
             break
-        for key, value in stats.as_dict().items():
-            totals[key] += value
-        committed_batches += 1
         if analysis_enabled:
             for item in batch.videos:
                 completed = _analyze_item(
@@ -562,6 +641,33 @@ def run_job(
         meta=run_meta,
     )
     return JobOutcome(run_id, status, IngestStats(**totals), pages, error)
+
+
+def resume_job(
+    conn: sqlite3.Connection,
+    adapter: SourceAdapter,
+    *,
+    run_id: int,
+    cancelled: Callable[[], bool] | None = None,
+) -> JobOutcome:
+    """Resume a terminal interrupted very-deep run from its last committed page."""
+    repo = Repository(conn)
+    run = repo.get_run(run_id)
+    if run is None:
+        raise ValueError(f"run {run_id} not found")
+    if run["profile"] != "very_deep":
+        raise ValueError("only very_deep runs support resumable page collection")
+    if not callable(getattr(adapter, "iter_batches", None)):
+        raise ValueError("configured adapter does not support resumable page collection")
+    repo.reopen_run(run_id)
+    return run_job(
+        conn,
+        adapter,
+        query=str(run["query"]),
+        profile=str(run["profile"]),
+        run_id=run_id,
+        cancelled=cancelled,
+    )
 
 
 def job_report(conn: sqlite3.Connection, run_id: int) -> dict[str, Any] | None:

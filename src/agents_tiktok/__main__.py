@@ -184,6 +184,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         # A browser-backed adapter instance is shared by the factory; serialize
         # live jobs rather than invoking it concurrently from multiple workers.
         max_concurrency=1 if args.live else 2,
+        # very_deep's collection budget is 30 minutes; leave a bounded 100s for
+        # browser startup/teardown without letting the source run unbounded.
+        job_timeout=1900.0 if args.live else None,
     )
     source = "live TikTok browser with search-index fallback" if args.live else "local fixture"
     print(f"serving on http://{args.host}:{args.port} ({source}-backed)")

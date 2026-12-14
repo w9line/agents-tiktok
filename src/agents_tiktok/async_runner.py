@@ -84,6 +84,8 @@ logger = logging.getLogger(__name__)
 MAX_SCHEDULED_PER_POLL = 8
 DEFAULT_JOB_TIMEOUT_SECONDS = 30.0
 DEFAULT_ANALYSIS_JOB_TIMEOUT_SECONDS = 1800.0
+SCALE_STALE_RUN_SECONDS = 120
+MAX_SCALE_RESTART_RECOVERIES = 3
 
 
 def _default_job_timeout() -> float:
@@ -220,6 +222,53 @@ def owns_job(conn: sqlite3.Connection, job_id: int, worker_id: str) -> bool:
     return row is not None
 
 
+def recover_stale_scale_jobs(conn: sqlite3.Connection, *, now: datetime | None = None) -> list[int]:
+    """Requeue only stale very-deep runs; active workers keep refreshing heartbeats."""
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        raise ValueError("recovery clock must be timezone-aware")
+    current = current.astimezone(UTC)
+    cutoff = timestamp(current - timedelta(seconds=SCALE_STALE_RUN_SECONDS))
+    recovered: list[int] = []
+    with transaction(conn):
+        rows = conn.execute(
+            "SELECT id, meta_json FROM collection_run WHERE status = 'running' "
+            "AND profile = 'very_deep' AND heartbeat_at IS NOT NULL AND heartbeat_at < ? ORDER BY id",
+            (cutoff,),
+        ).fetchall()
+        for row in rows:
+            job_id = int(row["id"])
+            meta = json.loads(row["meta_json"] or "{}")
+            retries = int(meta.get("scale_restart_recoveries", 0))
+            if retries >= MAX_SCALE_RESTART_RECOVERIES:
+                final_status = "partial" if int(meta.get("batches_committed", 0)) else "failed"
+                meta["scale_recovery_exhausted"] = True
+                conn.execute(
+                    "UPDATE collection_run SET status = ?, finished_at = ?, error = ?, meta_json = ?, "
+                    "worker_id = NULL WHERE id = ? AND status = 'running' AND heartbeat_at < ?",
+                    (
+                        final_status,
+                        timestamp(current),
+                        "interrupted scale job exceeded restart recovery limit",
+                        json.dumps(meta, ensure_ascii=False),
+                        job_id,
+                        cutoff,
+                    ),
+                )
+                continue
+            meta["scale_restart_recoveries"] = retries + 1
+            meta["scale_last_recovered_at"] = timestamp(current)
+            cur = conn.execute(
+                "UPDATE collection_run SET status = 'queued', worker_id = NULL, queued_at = ?, "
+                "heartbeat_at = NULL, error = NULL, meta_json = ? "
+                "WHERE id = ? AND status = 'running' AND heartbeat_at < ?",
+                (timestamp(current), json.dumps(meta, ensure_ascii=False), job_id, cutoff),
+            )
+            if cur.rowcount == 1:
+                recovered.append(job_id)
+    return recovered
+
+
 def cancel_job(conn: sqlite3.Connection, job_id: int) -> dict[str, Any]:
     """Request cancellation. Returns the job's status after the request.
 
@@ -347,6 +396,7 @@ class JobRunner:
             self._started = True
             conn = self._connect()
             try:
+                recover_stale_scale_jobs(conn)
                 queued_ids = [
                     int(row[0])
                     for row in conn.execute(
@@ -393,6 +443,18 @@ class JobRunner:
     def _schedule_loop(self) -> None:
         while not self._scheduler_stop.wait(self.scheduler_poll_interval):
             try:
+                conn = self._connect()
+                try:
+                    recovered = recover_stale_scale_jobs(conn)
+                finally:
+                    conn.close()
+                if recovered:
+                    with self._cond:
+                        pending_ids = {job_id for job_id, _ in self._pending} | self._running
+                        self._pending.extend(
+                            (job_id, threading.Event()) for job_id in recovered if job_id not in pending_ids
+                        )
+                        self._cond.notify_all()
                 self.dispatch_due_schedules()
             except Exception:  # noqa: BLE001 - scheduler failures must not kill workers
                 logger.exception("periodic search scheduler tick failed")

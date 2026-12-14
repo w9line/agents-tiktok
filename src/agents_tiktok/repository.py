@@ -119,6 +119,30 @@ class Repository:
                 (pages_fetched, utcnow(), json.dumps(merged, ensure_ascii=False), run_id),
             )
 
+    def reopen_run(self, run_id: int) -> None:
+        """Explicitly reopen a resumable partial/failed run without losing its checkpoint."""
+        with transaction(self.conn):
+            row = self.conn.execute(
+                "SELECT status, meta_json FROM collection_run WHERE id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"run {run_id} not found")
+            if row["status"] not in {"partial", "failed", "cancelled"}:
+                raise ValueError("only partial, failed, or cancelled runs can be resumed explicitly")
+            metadata = json.loads(row["meta_json"] or "{}")
+            if metadata.get("timeout_seconds") is not None:
+                raise ValueError(
+                    "timed-out jobs cannot be resumed while their source call may still be running"
+                )
+            checkpoint = metadata.get("scale_checkpoint")
+            if not isinstance(checkpoint, dict) or checkpoint.get("phase") == "done":
+                raise ValueError("run has no unfinished scale checkpoint")
+            self.conn.execute(
+                "UPDATE collection_run SET status = 'running', finished_at = NULL, error = NULL, "
+                "heartbeat_at = ? WHERE id = ?",
+                (utcnow(), run_id),
+            )
+
     def get_run(self, run_id: int) -> dict[str, Any] | None:
         row = self.conn.execute("SELECT * FROM collection_run WHERE id = ?", (run_id,)).fetchone()
         return _run_to_dict(row) if row else None

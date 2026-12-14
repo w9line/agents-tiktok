@@ -60,6 +60,18 @@ SEARCH_PROFILES: dict[str, dict[str, int]] = {
         "max_reply_threads": 50,
         "max_reply_pages_per_thread": 5,
         "max_replies_per_video": 300,
+        # Tokscrape 0.5.1 uses 12 search entries and 50 comments per API page.
+        # The scale path applies a separate global comment budget and checkpoints
+        # each successful page before requesting the next one.
+        "scale_max_videos": 240,
+        "scale_search_page_size": 12,
+        "scale_max_search_pages": 20,
+        "scale_comment_page_size": 50,
+        "scale_max_comments_per_video": 1000,
+        "scale_max_comment_pages_per_video": 20,
+        "scale_max_total_comments": 30000,
+        "scale_max_request_pages": 620,
+        "scale_max_elapsed_seconds": 1800,
     },
 }
 

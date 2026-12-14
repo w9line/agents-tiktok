@@ -231,6 +231,29 @@ class DiscoveryAdapterRouter:
             max_retries_per_adapter=self.max_retries_per_adapter,
         )
 
+    def iter_batches(
+        self,
+        query: str,
+        profile: str,
+        *,
+        checkpoint: dict[str, Any] | None = None,
+        progress_callback: Callable[
+            [dict[str, Any], dict[str, Any], dict[str, int | float]], None
+        ] | None = None,
+    ):
+        """Stream resumable large pages from the primary source without replaying lists."""
+        primary = self.adapters[0]
+        iterator: Any = getattr(primary, "iter_batches", None)
+        if profile == "very_deep" and callable(iterator):
+            yield from iterator(
+                query,
+                profile,
+                checkpoint=checkpoint,
+                progress_callback=progress_callback,
+            )
+            return
+        yield from self.search(query, profile)
+
     def _pause_before_retry(self, attempt_number: int) -> None:
         if self.retry_delay_seconds:
             delay = min(self.retry_delay_seconds * (2 ** (attempt_number - 1)), MAX_RETRY_DELAY_SECONDS)
