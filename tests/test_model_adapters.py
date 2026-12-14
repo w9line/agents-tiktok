@@ -124,43 +124,184 @@ def test_non_retryable_http_error_is_returned_for_comment_without_dropping_raw_i
     assert len(transport.calls) == 1
 
 
-def test_jev_uses_explicit_typed_endpoint_contract_not_chat_completions():
-    typed = {
-        "decision": "not_relevant",
-        "score": 0.1,
-        "rationale": "No relevant evidence.",
-        "evidence_quote": "",
+def decisions_response(choice="not_relevant", confidence=0.91, include_confidence=True):
+    answer = {
+        "type": "choice",
+        "name": "relevance",
+        "choice": choice,
+        "probabilities": [
+            {"value": "relevant", "probability": 0.02},
+            {"value": "not_relevant", "probability": 0.91},
+            {"value": "insufficient_context", "probability": 0.07},
+        ],
     }
-    transport = FakeTransport(typed)
+    if include_confidence:
+        answer["confidence"] = confidence
+    return {
+        "model": "jev-1.14.0",
+        "answers": [answer],
+        "usage": {
+            "input_tokens": 401,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "output_tokens": 0,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 401,
+        },
+    }
+
+
+def test_jev_uses_litellm_decisions_contract_and_preserves_parent_context():
+    response = decisions_response()
+    transport = FakeTransport(response, response)
     adapter = JevTypedDecisionAdapter(
         JevConfig(
-            endpoint_url="https://jev-gateway.test/typed/decision",
-            decision_schema="relevance.v2",
+            endpoint_url="https://jev-gateway.test/v1/decisions",
             model="jev-prod-alias",
             api_key_env=None,
+            retry=RetryConfig(attempts=1, backoff_seconds=0),
+        ),
+        transport=transport,
+        sleep=lambda _: None,
+    )
+    video = VideoContext("v1", description="Video description", transcript="transcript", ocr="OCR")
+    comments = [
+        CommentInput("parent", "Original parent text"),
+        CommentInput("reply", "Unrelated comment", parent_comment_id="parent", raw={"source": "raw"}),
+    ]
+
+    results = adapter.analyze(video, comments)
+
+    assert [r.status for r in results] == ["analyzed", "analyzed"]
+    assert [r.decision for r in results] == ["not_relevant", "not_relevant"]
+    assert results[1].score is None  # decisions API did not return this score
+    assert results[1].confidence == 0.91  # preserve returned confidence, not fabricated
+    assert results[1].rationale == "" and results[1].evidence_quote == ""
+    assert results[1].raw_input["parent_comment"] == {
+        "comment_id": "parent",
+        "text": "Original parent text",
+    }
+    assert results[1].raw_input["comment"]["source"] == {"source": "raw"}
+    assert results[1].raw_response == response
+
+    assert len(transport.calls) == 2  # one request per comment
+    url, payload, headers, _ = transport.calls[1]
+    assert url == "https://jev-gateway.test/v1/decisions"
+    assert payload["model"] == "jev-prod-alias"
+    assert set(payload) == {"model", "input", "questions"}
+    assert len(payload["questions"]) == 1
+    question = payload["questions"][0]
+    assert question["type"] == "choice"
+    assert question["name"] == "relevance"
+    assert question["instructions"]
+    assert [choice["value"] for choice in question["choices"]] == [
+        "relevant",
+        "not_relevant",
+        "insufficient_context",
+    ]
+    assert payload["input"][0]["type"] == "message"
+    assert payload["input"][0]["role"] == "user"
+    context_text = payload["input"][0]["content"][0]["text"]
+    assert '"comment_id": "parent"' in context_text
+    assert "Original parent text" in context_text
+    assert "Video description" in context_text and "transcript" in context_text and "OCR" in context_text
+    assert headers == {}
+    assert "chat/completions" not in url
+
+
+def test_jev_decisions_can_use_litellm_base_url_or_explicit_url():
+    from_env = JevConfig.from_env({"LITELLM_BASE_URL": "https://models.test/v1/"})
+    explicit = JevConfig.from_env({"JEV_DECISIONS_URL": "https://models.test/v1/decisions"})
+    assert from_env.endpoint_url == "https://models.test/v1/decisions"
+    assert explicit.endpoint_url == "https://models.test/v1/decisions"
+    assert JevConfig.from_env({"JEV_DECISIONS_URL": "https://models.test"}).endpoint_url == (
+        "https://models.test/v1/decisions"
+    )
+
+
+def test_jev_preserves_null_confidence_and_maps_refusal_to_abstention():
+    transport = FakeTransport(
+        decisions_response("relevant", include_confidence=False),
+        {"model": "jev", "answers": [{"type": "refusal", "name": "relevance"}], "usage": {}},
+    )
+    adapter = JevTypedDecisionAdapter(
+        JevConfig(
+            "https://models.test/v1/decisions",
+            api_key_env=None,
+            retry=RetryConfig(attempts=1, backoff_seconds=0),
+        ),
+        transport=transport,
+        sleep=lambda _: None,
+    )
+    results = adapter.analyze(VideoContext("v"), [CommentInput("c1", "text"), CommentInput("c2", "text")])
+    assert results[0].decision == "relevant"
+    assert results[0].confidence is None
+    assert results[0].score is None
+    assert results[1].decision == "insufficient_context"
+    assert results[1].confidence is None
+
+
+@pytest.mark.parametrize(
+    "bad_response, expected_error",
+    [
+        ({"answers": []}, "string model"),
+        ({"model": "jev"}, "answers array"),
+        ({"model": "jev", "answers": []}, "missing the 'relevance' answer"),
+        (
+            {"model": "jev", "answers": [{"type": "choice", "name": "relevance", "choice": "maybe"}]},
+            "relevance choice",
+        ),
+        (
+            {
+                "model": "jev",
+                "answers": [
+                    {
+                        "type": "choice",
+                        "name": "relevance",
+                        "choice": "relevant",
+                        "confidence": 1.5,
+                    }
+                ],
+            },
+            "confidence",
+        ),
+        (
+            {
+                "model": "jev",
+                "answers": [
+                    {"type": "choice", "name": "relevance", "choice": "relevant"},
+                    {"type": "choice", "name": "relevance", "choice": "not_relevant"},
+                ],
+            },
+            "duplicate answer name",
+        ),
+        (
+            {"model": "jev", "answers": [{"type": "predicate", "name": "relevance", "probability": 0.9}]},
+            "answer type",
+        ),
+    ],
+)
+def test_jev_invalid_decisions_responses_are_errors_and_keep_raw_context(bad_response, expected_error):
+    transport = FakeTransport(bad_response)
+    adapter = JevTypedDecisionAdapter(
+        JevConfig(
+            "https://models.test/v1/decisions",
+            api_key_env=None,
+            retry=RetryConfig(attempts=1, backoff_seconds=0),
         ),
         transport=transport,
         sleep=lambda _: None,
     )
     result = adapter.analyze(
-        VideoContext("v1", description="Video description"),
-        [CommentInput("c1", "Unrelated comment")],
+        VideoContext("v1"), [CommentInput("c1", "original comment", raw={"keep": True})]
     )[0]
-
-    assert result.status == "analyzed"
-    assert result.provider == "jev-typed"
-    assert result.model == "jev-prod-alias"
-    assert result.decision == "not_relevant"
-    url, payload, _, _ = transport.calls[0]
-    assert url == "https://jev-gateway.test/typed/decision"
-    assert payload["decision_schema"] == "relevance.v2"
-    assert payload["schema"]["required"] == ["decision", "score", "rationale", "evidence_quote"]
-    assert payload["input"]["video"]["description"] == "Video description"
-    assert "messages" not in payload
-    assert "chat/completions" not in url
+    assert result.status == "error"
+    assert expected_error in result.error
+    assert result.raw_response == bad_response
+    assert result.raw_input["comment"]["source"] == {"keep": True}
+    assert len(transport.calls) == 1
 
 
-def test_jev_is_unavailable_without_explicit_typed_endpoint_configuration():
+def test_jev_is_unavailable_without_explicit_decisions_endpoint_configuration():
     with pytest.raises(AdapterUnavailable, match="no chat-completions fallback"):
         JevTypedDecisionAdapter.from_env(environ={})
     with pytest.raises(AdapterUnavailable, match="no chat-completions fallback"):

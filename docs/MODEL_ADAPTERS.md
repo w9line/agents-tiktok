@@ -33,11 +33,13 @@ results = adapter.analyze(
 )
 ```
 
-## Jev typed decision endpoint
+## Jev via LiteLLM `/v1/decisions`
 
-Jev is intentionally **not** implemented as a chat model. Set `JEV_TYPED_ENDPOINT_URL` only when the deployment owner has supplied a working typed-decision endpoint. No default Jev endpoint, model alias, chat-completions fallback, or claim of availability is assumed. `JEV_DECISION_SCHEMA` (default `comment_relevance.v1`) identifies the deployment's typed schema, and optional `JEV_MODEL` selects an explicitly configured alias. Authentication uses the environment variable named by `JEV_API_KEY_ENV` (default `LITELLM_API_KEY`); Jev can override the retry/timeout settings with `JEV_TIMEOUT_SECONDS`, while shared retry values remain as above.
+Jev uses LiteLLM's documented OpenAI-Decisions endpoint, **not** chat completions. Set `JEV_DECISIONS_URL` to the full `/v1/decisions` route, or set `LITELLM_BASE_URL` to a prefix ending in `/v1`; `JEV_TYPED_ENDPOINT_URL` remains accepted as a compatibility alias for `JEV_DECISIONS_URL`. Set `JEV_MODEL` to an alias configured in the gateway (default `jev`). Authentication uses `JEV_API_KEY_ENV` (default `LITELLM_API_KEY`); Jev can override the retry/timeout settings with `JEV_TIMEOUT_SECONDS`, while shared retry values remain as above. When neither URL nor base URL is configured, `JevTypedDecisionAdapter.from_env()` raises `AdapterUnavailable`.
 
-The configured endpoint must accept a JSON POST with `decision_schema`, the local `schema`, and `input` fields, and return a direct JSON object satisfying the shared result contract. This is an explicit integration contract for a deployment-specific endpoint, **not** a claim that standard LiteLLM exposes such a route. The endpoint URL and supported schema must be verified with the gateway operator before enabling it. If `JEV_TYPED_ENDPOINT_URL` is absent, `JevTypedDecisionAdapter.from_env()` raises `AdapterUnavailable` rather than pretending Jev is usable.
+Each comment is sent separately as the standard `{model, input, questions}` request. `input` is a user message with `input_text` containing the video, comment and that comment's parent context; `questions` contains one `choice` question with values `relevant`, `not_relevant`, and `insufficient_context`. The adapter parses LiteLLM's `{model, answers, usage}` response by answer name and keeps the complete response. `confidence` is exposed only when the returned answer supplies a valid confidence in `[0, 1]`; it is never estimated from probabilities. The shared `score`, `rationale`, and `evidence_quote` remain unset/empty because `/v1/decisions` returns typed answers, not a free-form score/rationale/verbatim quote. A `refusal` answer maps to `insufficient_context`.
+
+References: [LiteLLM `/v1/decisions` format](https://docs.litellm.ai/docs/decisions/openai_format) and [route overview](https://docs.litellm.ai/docs/decisions). Tests use fake JSON transports and make no external requests. A configured URL/alias is not proof of model availability; live availability requires a separate authorized request.
 
 ## Verification boundaries
 

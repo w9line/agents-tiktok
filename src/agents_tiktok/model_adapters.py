@@ -1,8 +1,8 @@
 """Per-comment relevance analysis through explicitly configured LiteLLM endpoints.
 
-GigaChat uses LiteLLM's OpenAI-compatible chat-completions route. Jev is kept
-separate: its adapter requires an explicitly configured typed-decision endpoint
-and never falls back to chat completions. No provider is contacted at import time.
+GigaChat uses LiteLLM's OpenAI-compatible chat-completions route. Jev uses
+LiteLLM's typed OpenAI-Decisions route at ``/v1/decisions`` and does not fall
+back to chat completions. No provider is contacted at import time.
 """
 
 from __future__ import annotations
@@ -88,6 +88,9 @@ class CommentAnalysis:
     raw_input: dict[str, Any]
     raw_response: dict[str, Any] | None = None
     error: str | None = None
+    # Model-reported confidence, only when the provider actually returns one.
+    # Never synthesized: stays ``None`` when the endpoint does not report it.
+    confidence: float | None = None
 
 
 class JsonTransport(Protocol):
@@ -113,9 +116,7 @@ class UrllibJsonTransport:
                 body = response.read()
         except urllib.error.HTTPError as exc:
             retryable = exc.code == 429 or exc.code >= 500
-            raise ModelRequestError(
-                f"model endpoint returned HTTP {exc.code}", retryable=retryable
-            ) from None
+            raise ModelRequestError(f"model endpoint returned HTTP {exc.code}", retryable=retryable) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             # Do not expose a URL that may contain deployment-specific details.
             reason = getattr(exc, "reason", None)
@@ -177,11 +178,15 @@ class GigaChatConfig:
 
 @dataclass(frozen=True)
 class JevConfig:
-    """Jev typed decision endpoint; endpoint URL is deployment-specific."""
+    """LiteLLM ``/v1/decisions`` endpoint configuration for Jev.
+
+    Jev is served by LiteLLM's typed decision route (``POST /v1/decisions``),
+    not by chat completions. The endpoint URL is deployment-specific; a base
+    URL is accepted and normalised to ``<base>/v1/decisions``.
+    """
 
     endpoint_url: str
-    decision_schema: str = "comment_relevance.v1"
-    model: str | None = None
+    model: str = "jev"
     api_key_env: str | None = "LITELLM_API_KEY"
     timeout_seconds: float = 30
     retry: RetryConfig = field(default_factory=RetryConfig)
@@ -189,16 +194,18 @@ class JevConfig:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> JevConfig:
         env = os.environ if environ is None else environ
-        endpoint = env.get("JEV_TYPED_ENDPOINT_URL")
+        endpoint = env.get("JEV_DECISIONS_URL") or env.get("JEV_TYPED_ENDPOINT_URL")
+        if not endpoint:
+            base_url = env.get("LITELLM_BASE_URL")
+            endpoint = f"{base_url.rstrip('/')}/decisions" if base_url else None
         if not endpoint:
             raise AdapterUnavailable(
-                "Jev is unavailable until JEV_TYPED_ENDPOINT_URL points to a configured "
-                "typed-decision endpoint; no chat-completions fallback is used"
+                "Jev is unavailable until JEV_DECISIONS_URL (or LITELLM_BASE_URL) points to a "
+                "LiteLLM /v1/decisions endpoint; no chat-completions fallback is used"
             )
         return cls(
-            endpoint_url=endpoint,
-            decision_schema=env.get("JEV_DECISION_SCHEMA", "comment_relevance.v1"),
-            model=env.get("JEV_MODEL") or None,
+            endpoint_url=normalize_decisions_url(endpoint),
+            model=env.get("JEV_MODEL") or "jev",
             api_key_env=env.get("JEV_API_KEY_ENV", "LITELLM_API_KEY"),
             timeout_seconds=float(env.get("JEV_TIMEOUT_SECONDS", "30")),
             retry=RetryConfig(
@@ -206,6 +213,18 @@ class JevConfig:
                 backoff_seconds=float(env.get("MODEL_RETRY_BACKOFF_SECONDS", "0.2")),
             ),
         )
+
+
+def normalize_decisions_url(endpoint_url: str) -> str:
+    """Return a ``/v1/decisions`` route for a given proxy base or route URL."""
+    trimmed = endpoint_url.rstrip("/")
+    if not trimmed:
+        return trimmed
+    if trimmed.endswith("/decisions"):
+        return trimmed
+    if trimmed.endswith("/v1"):
+        return f"{trimmed}/decisions"
+    return f"{trimmed}/v1/decisions"
 
 
 class _PerCommentAdapter:
@@ -231,15 +250,10 @@ class _PerCommentAdapter:
         self.transport = transport or UrllibJsonTransport()
         self._sleep = sleep
 
-    def analyze(
-        self, video: VideoContext, comments: Sequence[CommentInput]
-    ) -> list[CommentAnalysis]:
+    def analyze(self, video: VideoContext, comments: Sequence[CommentInput]) -> list[CommentAnalysis]:
         """Analyze every input comment separately, preserving order and failures."""
         parent_by_id = {comment.comment_id: comment.text for comment in comments}
-        return [
-            self._analyze_one(video, comment, parent_by_id)
-            for comment in comments
-        ]
+        return [self._analyze_one(video, comment, parent_by_id) for comment in comments]
 
     def _analyze_one(
         self, video: VideoContext, comment: CommentInput, parent_by_id: Mapping[str, str]
@@ -332,9 +346,7 @@ class _PerCommentAdapter:
             api_key = os.environ.get(self.api_key_env)
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-        return self.transport.post_json(
-            self.endpoint_url, payload, headers, self.timeout_seconds
-        )
+        return self.transport.post_json(self.endpoint_url, payload, headers, self.timeout_seconds)
 
     def _invoke_and_validate(
         self, video: VideoContext, comment: CommentInput, parent_text: str | None
@@ -403,9 +415,7 @@ def _messages(video: VideoContext, comment: CommentInput, parent_text: str | Non
         },
         "comment": {"id": comment.comment_id, "text": comment.text},
         "parent_comment": (
-            {"id": comment.parent_comment_id, "text": parent_text}
-            if parent_text is not None
-            else None
+            {"id": comment.parent_comment_id, "text": parent_text} if parent_text is not None else None
         ),
     }
     user = (
@@ -463,11 +473,150 @@ class GigaChatAdapter(_PerCommentAdapter):
         return _chat_decision(response), response
 
 
-class JevTypedDecisionAdapter(_PerCommentAdapter):
-    """Call an explicitly configured typed decision endpoint for Jev.
+RELEVANCE_QUESTION = "relevance"
 
-    The deployment must implement the documented request/response contract;
-    this class intentionally does not assume Jev supports chat completions.
+
+def _decisions_questions() -> list[dict[str, Any]]:
+    """The typed decision question sent for one comment.
+
+    The native Decisions API has no free-text answer type. Ask one ``choice``
+    question whose values are the application's exact decision enum; do not
+    prompt the model for synthetic rationale or quote strings.
+    """
+    return [
+        {
+            "type": "choice",
+            "name": RELEVANCE_QUESTION,
+            "instructions": (
+                "Classify this single TikTok comment's relevance to the research "
+                "query using the provided video description, transcript, OCR, and "
+                "parent comment. Use 'relevant' only with supporting evidence; "
+                "use 'insufficient_context' when context needed to decide is missing; "
+                "otherwise use 'not_relevant'. Do not infer missing context."
+            ),
+            "choices": [
+                {"value": "relevant", "description": "The comment bears on the research query."},
+                {"value": "not_relevant", "description": "The comment is not relevant."},
+                {
+                    "value": "insufficient_context",
+                    "description": "There is not enough context to decide; abstain.",
+                },
+            ],
+        }
+    ]
+
+
+def _decisions_input(
+    video: VideoContext, comment: CommentInput, parent_text: str | None
+) -> list[dict[str, Any]]:
+    """Build the ``input`` message array for one comment's context.
+
+    Parent context (id + text) is attached to *this* comment's messages so the
+    model sees it even when the parent is not in the analyzed sequence.
+    """
+    context = {
+        "video": {
+            "video_id": video.video_id,
+            "description": video.description,
+            "transcript": video.transcript,
+            "ocr": video.ocr,
+        },
+        "comment": {"comment_id": comment.comment_id, "text": comment.text},
+        "parent_comment": (
+            {"comment_id": comment.parent_comment_id, "text": parent_text}
+            if parent_text is not None
+            else None
+        ),
+    }
+    return [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": (
+                        "Evaluate the single comment below for relevance to the research "
+                        "query, using the video description/transcript/OCR and the parent "
+                        "comment as context. Do not infer missing context.\n"
+                        f"Context JSON: {json.dumps(context, ensure_ascii=False)}"
+                    ),
+                }
+            ],
+        }
+    ]
+
+
+def _reported_confidence(value: Any, response: dict[str, Any]) -> float | None:
+    """Validate and preserve provider confidence; never estimate a substitute."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+        raise ModelResponseError("answer confidence must be a number from 0 to 1", raw_response=response)
+    return float(value)
+
+
+def parse_decisions_response(response: dict[str, Any]) -> dict[str, Any]:
+    """Parse LiteLLM's ``{model, answers, usage}`` Decisions response shape.
+
+    This route provides typed answers, not rationale or verbatim evidence text.
+    Those shared fields remain empty; the provider's ``confidence`` is preserved
+    only when present. The original full response is retained separately.
+    """
+    model = response.get("model")
+    if not isinstance(model, str) or not model:
+        raise ModelResponseError("decisions response is missing a string model", raw_response=response)
+    answers = response.get("answers")
+    if not isinstance(answers, list):
+        raise ModelResponseError("decisions response is missing an answers array", raw_response=response)
+    answer_map: dict[str, dict[str, Any]] = {}
+    for answer in answers:
+        if not isinstance(answer, dict) or not isinstance(answer.get("name"), str):
+            raise ModelResponseError(
+                "each answer must be an object with a string 'name'", raw_response=response
+            )
+        name = answer["name"]
+        if name in answer_map:
+            raise ModelResponseError(f"duplicate answer name '{name}'", raw_response=response)
+        answer_map[name] = answer
+
+    relevance = answer_map.get(RELEVANCE_QUESTION)
+    if relevance is None:
+        raise ModelResponseError(
+            f"decisions response is missing the '{RELEVANCE_QUESTION}' answer",
+            raw_response=response,
+        )
+
+    if relevance.get("type") == "refusal":
+        decision: Decision = "insufficient_context"
+        confidence = None
+    elif relevance.get("type") == "choice":
+        choice = relevance.get("choice")
+        if choice not in DECISIONS:
+            raise ModelResponseError(
+                f"relevance choice must be one of {', '.join(DECISIONS)}", raw_response=response
+            )
+        decision = choice  # type: ignore[assignment]
+        confidence = _reported_confidence(relevance.get("confidence"), response)
+    else:
+        raise ModelResponseError("relevance answer type must be 'choice' or 'refusal'", raw_response=response)
+
+    return {
+        "decision": decision,
+        "score": None,
+        "rationale": "",
+        "evidence_quote": "",
+        "confidence": confidence,
+    }
+
+
+class JevTypedDecisionAdapter(_PerCommentAdapter):
+    """Analyze comments through LiteLLM's ``POST /v1/decisions`` route for Jev.
+
+    The request body is the documented OpenAI-Decisions shape
+    (``model`` + ``input`` message array + ``questions``), and the response is
+    read as ``{model, answers, usage}``. This adapter never uses chat
+    completions and never invents confidence or source data.
     """
 
     provider = "jev-typed"
@@ -480,9 +629,9 @@ class JevTypedDecisionAdapter(_PerCommentAdapter):
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if not config.endpoint_url:
-            raise AdapterUnavailable("Jev typed-decision endpoint URL is required")
+            raise AdapterUnavailable("Jev /v1/decisions endpoint URL is required")
         super().__init__(
-            endpoint_url=config.endpoint_url,
+            endpoint_url=normalize_decisions_url(config.endpoint_url),
             model=config.model or "jev",
             api_key_env=config.api_key_env,
             timeout_seconds=config.timeout_seconds,
@@ -490,7 +639,6 @@ class JevTypedDecisionAdapter(_PerCommentAdapter):
             transport=transport,
             sleep=sleep,
         )
-        self.decision_schema = config.decision_schema
 
     @classmethod
     def from_env(
@@ -498,32 +646,22 @@ class JevTypedDecisionAdapter(_PerCommentAdapter):
     ) -> JevTypedDecisionAdapter:
         return cls(JevConfig.from_env(environ), transport=transport)
 
+    def _build_payload(
+        self, video: VideoContext, comment: CommentInput, parent_text: str | None
+    ) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "input": _decisions_input(video, comment, parent_text),
+            "questions": _decisions_questions(),
+        }
+
     def _invoke_and_validate(
         self, video: VideoContext, comment: CommentInput, parent_text: str | None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        payload: dict[str, Any] = {
-            "decision_schema": self.decision_schema,
-            "schema": COMMENT_DECISION_SCHEMA,
-            "input": {
-                "video": {
-                    "id": video.video_id,
-                    "description": video.description,
-                    "transcript": video.transcript,
-                    "ocr": video.ocr,
-                },
-                "comment": {"id": comment.comment_id, "text": comment.text},
-                "parent_comment": (
-                    {"id": comment.parent_comment_id, "text": parent_text}
-                    if parent_text is not None
-                    else None
-                ),
-            },
-        }
-        if self.model != "jev":
-            payload["model"] = self.model
+        payload = self._build_payload(video, comment, parent_text)
         response = self._post(payload)
         try:
-            decision = _validate_decision(response)
+            decision = parse_decisions_response(response)
         except ModelResponseError as exc:
             exc.raw_response = response
             raise

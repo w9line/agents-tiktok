@@ -31,9 +31,10 @@ Ordered by what blocks the most value.
    embedding prefilter, raw comments retained regardless of score,
    `insufficient_context` abstention, threshold calibration on a separate split
    and evaluation on an untouched test split.
-6. **Jev vs GigaChat experiment.** Not run. Needs the real LiteLLM alias and
-   the typed Jev endpoint discovered first; `/chat/completions` must not be
-   assumed.
+6. **Jev vs GigaChat experiment.** Not run. The Jev adapter follows LiteLLM's
+   documented `/v1/decisions` contract, but the live gateway alias and inference
+   remain unverified; do not claim model availability without an authorized
+   request and response.
 7. **Async MCP / job execution.** Async MCP and HTTP execution, persisted
    status/results, cancellation, bounded queue/concurrency and timeouts are
    implemented. MCP and fixture HTTP modes remain fixture-backed; HTTP `serve
