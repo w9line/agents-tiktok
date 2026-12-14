@@ -55,11 +55,12 @@ was stored, not proof of complete coverage.
 
 The MCP server implements JSON-RPC 2.0 over newline-delimited stdio without
 adding a runtime dependency. Its tools call the existing job, repository and
-result layers. The MCP CLI requires a local fixture; `start_search` runs
-synchronously because it has no queue or background worker. This MCP path does
-not opt into live collection. Separate CLI and HTTP API paths may use the
-optional bounded browser adapter; tool descriptions and responses must not
-imply background execution or complete corpus coverage.
+result layers. The MCP CLI requires an explicit `--live` or `--fixture` choice;
+`--live` uses the bounded browser/search-index fallback and its proxy/Chromium
+configuration. The selected adapter determines persisted run provenance and the
+reported caveat; an unclassifiable injected adapter is `unknown`, never silently
+fixture or live. Tool descriptions and responses must not imply complete corpus
+coverage.
 
 ## D9 — Search-index discovery is a distinct, bounded fallback
 

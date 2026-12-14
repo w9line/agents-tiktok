@@ -11,8 +11,10 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 > zero-result searches. All sources are bounded samples, not complete coverage.
 > The provider-neutral discovery router adds bounded retries/failover and attempt
 > traces to the explicit `--live` path (browser first, then public search indexes).
-> Fixtures and MCP stay fixture-backed; indexed URLs are clearly attributed and
-> are not native TikTok search or verified video pages. See [model configuration](docs/MODEL_ADAPTERS.md),
+> The MCP stdio CLI explicitly selects either `--live` or `--fixture`; live MCP
+> uses the same browser/search-index fallback as other live CLI paths and persists
+> adapter-derived provenance. Indexed URLs are clearly attributed and are not
+> native TikTok search or verified video pages. See [model configuration](docs/MODEL_ADAPTERS.md),
 > [index smoke](docs/INDEX_DISCOVERY_SMOKE.md), and [open gaps](docs/OPEN_GAPS.md).
 
 ## What exists today
@@ -27,7 +29,7 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Search-index video discovery (Bing, DuckDuckGo) | implemented; bounded; challenges/errors are unavailable, never success |
 | Optional Tokscrape browser search and top-level comments | implemented; bounded live route with recorded errors/coverage |
 | Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; `--live` uses browser then search-index fallback |
-| MCP stdio tools: async start, job status/cancel/results, corpus, evidence | implemented + tested; fixture-backed, not live TikTok search |
+| MCP stdio tools: async start, job status/cancel/results, corpus, evidence | implemented + tested; explicit `--live` or `--fixture`; adapter-derived provenance |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
@@ -86,6 +88,10 @@ curl -s -X DELETE localhost:8080/jobs/1
 # launch the MCP stdio server from a local fixture (for an MCP client)
 .venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 \
     mcp --fixture tests/fixtures/tiktok_search.json
+# opt into live browser search with the public search-index fallback
+.venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 mcp --live \
+    --proxy http://127.0.0.1:3128 --chromium /usr/bin/chromium \
+    --profile-dir ~/.cache/agents-tiktok/browser-profile
 ```
 
 The `collect-video` command fetches only the known video's comments and replies;
@@ -96,11 +102,15 @@ proxy or standard proxy environment.
 
 The MCP server implements JSON-RPC 2.0 over newline-delimited stdio and exposes
 `start_search`, `get_job_status`, `cancel_job`, `get_job_results`, `get_corpus`,
-and `get_evidence`. `start_search` returns a `job_id` immediately; poll status
-until terminal before relying on results. MCP is fixture-backed. HTTP `POST /jobs`
-also enqueues work; `GET /jobs/<id>` reports lifecycle/status and `DELETE /jobs/<id>`
-requests cooperative cancellation. HTTP `serve --live` can use the same async
-runner with the bounded browser-first/index-fallback adapter.
+and `get_evidence`. Start it explicitly with `mcp --live` for the bounded live
+browser/index fallback or `mcp --fixture <path>` for local fixture replay. The
+selected adapter determines the persisted run source and caveat; an unknown
+injected adapter is marked unknown, never silently as fixture. `start_search`
+returns a `job_id` immediately; poll status until terminal before relying on
+results. HTTP `POST /jobs` also enqueues work; `GET /jobs/<id>` reports
+lifecycle/status and `DELETE /jobs/<id>` requests cooperative cancellation.
+HTTP `serve --live` can use the same async runner with the bounded
+browser-first/index-fallback adapter.
 
 ## Live browser collection
 
@@ -158,8 +168,9 @@ reported failed and its bounded worker slot remains occupied until that call
 returns; Python cannot forcibly terminate a running thread. Cancellation is
 observed at adapter/batch boundaries and already committed corpus data remains.
 
-Async lifecycle support does not itself make search live: the MCP and fixture
-HTTP modes use the local fixture adapter. When `serve --live` is selected, the
+Async lifecycle support does not itself make search live: the MCP source is
+selected explicitly and each run records the selected adapter provenance. The
+fixture HTTP mode uses local data; when `serve --live` is selected, the
 background job uses the configured live browser/index fallback; its result is
 still bounded and may be partial/unavailable, never a completeness claim.
 

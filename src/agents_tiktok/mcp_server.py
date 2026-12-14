@@ -2,8 +2,14 @@
 
 This is a small JSON-RPC 2.0 implementation of MCP stdio (newline-delimited
 UTF-8 JSON messages); it deliberately adds no runtime dependency. It exposes
-only operations backed by the repository/API. In this checkout the CLI is
-fixture-only: no tool claims to search live TikTok.
+only operations backed by the repository/API.
+
+The server is adapter-agnostic: the caller supplies a
+:class:`~agents_tiktok.provenance.CollectionAdapter`, so the same server serves
+a live browser/index route or a local fixture. Provenance comes from that
+adapter and is persisted on the run; tool descriptions, the initialize
+instructions and every job response are generated from it, so a live job is
+never described or recorded as a fixture (and vice versa).
 """
 
 from __future__ import annotations
@@ -15,8 +21,16 @@ from collections.abc import Callable
 from typing import Any, TextIO
 
 from .api import _run_results
-from .async_runner import EXECUTION_NOTE, JobQueueFull, JobRunner
+from .async_runner import JobQueueFull, JobRunner
 from .jobs import job_report
+from .provenance import (
+    FIXTURE,
+    LIVE,
+    UNKNOWN,
+    CollectionAdapter,
+    describe_adapter,
+    provenance_note,
+)
 from .repository import Repository
 from .sources import SEARCH_PROFILES, SourceAdapter
 
@@ -29,14 +43,30 @@ COVERAGE_NOTE = (
 )
 
 
-def _tool_definitions() -> list[dict[str, Any]]:
+_START_SEARCH_SOURCE = {
+    LIVE: (
+        "Enqueues bounded live TikTok collection (headless Chromium search with a "
+        "public search-index fallback). Live results may be partial or empty."
+    ),
+    FIXTURE: (
+        "Enqueues bounded collection from a local JSON fixture. Records are replayed, "
+        "not collected from live TikTok."
+    ),
+    UNKNOWN: (
+        "Enqueues bounded collection through an adapter whose provenance was not declared; "
+        "treat the records as unverified source data."
+    ),
+}
+
+
+def _tool_definitions(source: str = UNKNOWN) -> list[dict[str, Any]]:
     return [
         {
             "name": "start_search",
             "description": (
                 "Enqueue a bounded background job and return immediately with job_id. "
                 "Poll get_job_status and read results with get_job_results. "
-                "This CLI uses only a local fixture adapter, not live TikTok search."
+                + _START_SEARCH_SOURCE.get(source, _START_SEARCH_SOURCE[UNKNOWN])
             ),
             "inputSchema": {
                 "type": "object",
@@ -124,26 +154,63 @@ def _tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
+def _as_collection_adapter(
+    adapter: CollectionAdapter | Callable[[], SourceAdapter],
+) -> CollectionAdapter:
+    """Keep the old factory injection API safe without defaulting it to fixture."""
+    if isinstance(adapter, CollectionAdapter):
+        return adapter
+    sample = adapter()
+    provenance = describe_adapter(sample)
+    return CollectionAdapter(
+        kind=provenance.kind,
+        factory=adapter,
+        description=f"compat:{provenance.adapter_name}",
+    )
+
+
 class MCPServer:
     """Handle MCP JSON-RPC messages over a caller-owned SQLite connection."""
 
     def __init__(
         self,
         conn: sqlite3.Connection,
-        adapter_factory: Callable[[], SourceAdapter],
+        adapter: CollectionAdapter | Callable[[], SourceAdapter],
         runner: JobRunner | None = None,
     ) -> None:
         self.conn = conn
         self.repo = Repository(conn)
-        self.adapter_factory = adapter_factory
+        self.adapter = _as_collection_adapter(adapter)
+        self.provenance = self.adapter.provenance()
         database_path = str(conn.execute("PRAGMA database_list").fetchone()[2])
         if runner is None:
             if not database_path:
                 raise ValueError("background jobs require a file-backed SQLite database")
-            runner = JobRunner(database_path, adapter_factory)
+            runner = JobRunner(
+                database_path,
+                self.adapter.factory,
+                adapter=self.adapter,
+                # A live browser route owns one Chromium profile; serialize live
+                # jobs instead of racing several browsers over that profile.
+                max_concurrency=1 if self.provenance.kind == LIVE else 2,
+            )
+        if runner.provenance != self.provenance:
+            raise ValueError(
+                "MCP adapter and job runner provenance differ: "
+                f"{self.provenance.as_dict()!r} != {runner.provenance.as_dict()!r}"
+            )
         self.runner = runner
         self.runner.start()
-        self.tools = _tool_definitions()
+        self.tools = _tool_definitions(self.provenance.kind)
+
+    # Backwards-compatible factory accessor for callers that used it directly.
+    @property
+    def adapter_factory(self) -> Callable[[], SourceAdapter]:
+        return self.adapter.factory
+
+    @property
+    def source(self) -> str:
+        return self.provenance.kind
 
     def close(self) -> None:
         """Cancel outstanding work and shut down the in-process worker pool."""
@@ -192,10 +259,13 @@ class MCPServer:
                 "result": {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
-                    "serverInfo": SERVER_INFO,
+                    "serverInfo": {**SERVER_INFO, "source": self.provenance.kind},
                     "instructions": (
-                        "Tools operate on the local agents-tiktok corpus. start_search enqueues background "
-                        "fixture-backed work; poll job status. This CLI does not access live TikTok search."
+                        "Tools operate on the local agents-tiktok corpus. "
+                        "start_search enqueues background collection over the configured "
+                        f"{self.provenance.kind} adapter ({self.provenance.strategy}); poll job status "
+                        "with get_job_status and read results with get_job_results. "
+                        + provenance_note(self.provenance.kind, self.provenance.strategy)
                     ),
                 },
             }
@@ -228,15 +298,17 @@ class MCPServer:
             if not isinstance(profile, str) or profile not in SEARCH_PROFILES:
                 raise ValueError(f"profile must be one of {sorted(SEARCH_PROFILES)}")
             try:
-                job = self.runner.enqueue(
-                    query=query.strip(), profile=profile, source="fixture", submitter="mcp"
-                )
+                # No source argument: the runner persists the adapter's own
+                # provenance, so an MCP job can never be mislabelled here.
+                job = self.runner.enqueue(query=query.strip(), profile=profile, submitter="mcp")
             except JobQueueFull:
                 raise
             return {
                 **job.as_dict(),
                 "execution": "background",
-                "note": EXECUTION_NOTE,
+                "source": self.provenance.kind,
+                "provenance": self.provenance.as_dict(),
+                "note": provenance_note(self.provenance.kind, self.provenance.strategy),
                 "limits": {
                     "max_concurrency": self.runner.max_concurrency,
                     "max_queue": self.runner.max_queue,
@@ -312,16 +384,21 @@ class MCPServer:
 
 def serve_stdio(
     conn: sqlite3.Connection,
-    adapter_factory: Callable[[], SourceAdapter],
+    adapter: CollectionAdapter | Callable[[], SourceAdapter],
     *,
     reader: TextIO = sys.stdin,
     writer: TextIO = sys.stdout,
 ) -> None:
     """Run MCP's newline-delimited stdio transport until the input closes.
 
+    ``adapter`` is a provenance-bound registry entry. A bare factory is still
+    accepted for compatibility but its adapter is classified on the spot; if
+    it cannot be classified, the run is marked ``unknown`` rather than fixture.
+
     stdout is reserved for protocol messages. Diagnostics belong on stderr.
     """
-    server = MCPServer(conn, adapter_factory)
+    adapter = _as_collection_adapter(adapter)
+    server = MCPServer(conn, adapter)
     for line in reader:
         if not line.strip():
             continue

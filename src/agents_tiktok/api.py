@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .async_runner import EXECUTION_NOTE, LIVE_EXECUTION_NOTE, JobQueueFull, JobRunner, UnknownJob
+from .async_runner import JobQueueFull, JobRunner, UnknownJob
 from .jobs import job_report
 from .repository import Repository
 from .sources import SEARCH_PROFILES, SourceAdapter
@@ -44,12 +44,13 @@ def make_handler(
     conn: sqlite3.Connection,
     adapter_factory: AdapterFactory,
     runner: JobRunner | None = None,
-    source: str = "fixture",
+    source: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     repo = Repository(conn)
     db_lock = threading.RLock()
     runner = runner or JobRunner(_sqlite_path(conn), adapter_factory)
     assert runner is not None
+    configured_source = source or runner.provenance.kind
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "agents-tiktok/0.1"
@@ -153,17 +154,23 @@ def make_handler(
                 return self._error(400, "submitter must be a string of at most 128 characters")
             try:
                 job = runner.enqueue(
-                    query=query.strip(), profile=profile, submitter=submitter, source=source
+                    query=query.strip(),
+                    profile=profile,
+                    submitter=submitter,
+                    source=configured_source,
                 )
             except JobQueueFull as exc:
                 return self._send(429, {"error": str(exc)})
+            job_status = runner.status(job.job_id)
+            actual_source = job_status["source"]
             return self._send(
                 202,
                 {
                     **job.as_dict(),
                     "execution": "background",
-                    "source": source,
-                    "note": LIVE_EXECUTION_NOTE if source == "live" else EXECUTION_NOTE,
+                    "source": actual_source,
+                    "provenance": job_status["provenance"],
+                    "note": job_status["note"],
                     "limits": {
                         "max_concurrency": runner.max_concurrency,
                         "max_queue": runner.max_queue,
@@ -229,7 +236,7 @@ def serve(
     max_concurrency: int = 2,
     job_timeout: float = 30.0,
     max_queue: int = 32,
-    source: str = "fixture",
+    source: str | None = None,
 ) -> ThreadingHTTPServer:
     job_runner = runner or JobRunner(
         _sqlite_path(conn),

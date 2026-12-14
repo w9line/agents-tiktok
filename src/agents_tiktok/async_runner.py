@@ -53,6 +53,17 @@ from typing import Any
 
 from .db import connect, init_db, transaction
 from .jobs import JobCancelled, JobOutcome, run_job
+from .provenance import (
+    FIXTURE,
+    LIVE,
+    PROVENANCE_KINDS,
+    PROVENANCE_META_KEY,
+    UNKNOWN,
+    AdapterProvenance,
+    CollectionAdapter,
+    describe_adapter,
+    provenance_note,
+)
 from .repository import Repository, utcnow
 from .sources import SEARCH_PROFILES, SourceAdapter
 
@@ -61,9 +72,11 @@ RUNNING = "running"
 TERMINAL_STATUSES = frozenset({"succeeded", "partial", "failed", "cancelled"})
 ALL_STATUSES = frozenset({QUEUED, RUNNING}) | TERMINAL_STATUSES
 
+# Kept for callers that pin a note; the MCP/HTTP surfaces derive it from the
+# adapter actually configured (see provenance.provenance_note).
 EXECUTION_NOTE = (
     "Background execution: start returns a job_id before collection finishes. "
-    "Results depend on the configured source adapter; fixture-backed results are not from live TikTok."
+    "Results depend on the configured source adapter; consult persisted provenance for its caveat."
 )
 LIVE_EXECUTION_NOTE = (
     "Background execution uses the configured live browser/index fallback. "
@@ -77,6 +90,15 @@ class JobQueueFull(RuntimeError):
 
 class UnknownJob(LookupError):
     """Raised when a job id does not exist."""
+
+
+class _UnbuildableAdapter:
+    """Stand-in for a factory that could not be built: provenance stays unknown."""
+
+    name = "unknown"
+
+    def search(self, query: str, profile: str):  # pragma: no cover - never dispatched
+        raise RuntimeError("adapter factory could not be built")
 
 
 @dataclass(frozen=True)
@@ -192,6 +214,7 @@ class JobRunner:
         max_queue: int = 32,
         max_jobs_per_submitter: int = 16,
         poll_interval: float = 0.02,
+        adapter: CollectionAdapter | None = None,
     ) -> None:
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be at least 1")
@@ -205,6 +228,16 @@ class JobRunner:
             raise ValueError("poll_interval must be positive")
         self.db_path = db_path
         self.adapter_factory = adapter_factory
+        # Provenance is fixed at construction: either the surface supplied a
+        # registry entry (validated against the adapter it builds), or it is
+        # derived from the adapter, or - for an unregistered factory - it stays
+        # explicitly ``unknown`` instead of defaulting to a false ``fixture``.
+        self.collection_adapter = adapter
+        self.provenance: AdapterProvenance = (
+            adapter.provenance() if adapter is not None else self._factory_provenance()
+        )
+        if self.provenance.kind not in PROVENANCE_KINDS:  # pragma: no cover - defensive
+            raise ValueError(f"unsupported provenance kind: {self.provenance.kind!r}")
         self.max_concurrency = max_concurrency
         self.job_timeout = float(job_timeout)
         self.max_queue = max_queue
@@ -229,6 +262,18 @@ class JobRunner:
             init_conn.close()
 
     # ------------------------------------------------------------ plumbing
+    def _factory_provenance(self) -> AdapterProvenance:
+        """Classify an injected factory by building one throwaway adapter.
+
+        A factory that raises here (e.g. missing optional live dependency) is
+        still classified ``unknown``: construction must not depend on the live
+        stack being importable, and ``unknown`` never claims to be fixture data.
+        """
+        try:
+            return describe_adapter(self.adapter_factory())
+        except Exception:  # noqa: BLE001 - provenance must not fail runner construction
+            return describe_adapter(_UnbuildableAdapter())
+
     def _connect(self) -> sqlite3.Connection:
         conn = connect(self.db_path)
         init_db(conn)
@@ -302,15 +347,29 @@ class JobRunner:
         *,
         query: str,
         profile: str = "quick",
-        source: str = "fixture",
+        source: str | None = None,
         submitter: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> EnqueuedJob:
-        """Create a ``queued`` run row and wake a worker. Returns immediately."""
+        """Create a ``queued`` run row and wake a worker. Returns immediately.
+
+        ``source`` is the persisted ``collection_run.source``. It is no longer
+        defaulted: pass it only to override the adapter's own provenance, and a
+        mismatching override is rejected (see :meth:`_resolve_source`).
+        """
         if not query or not query.strip():
             raise ValueError("query must be a non-empty string")
         if profile not in SEARCH_PROFILES:
             raise ValueError(f"profile must be one of {sorted(SEARCH_PROFILES)}")
+        kind = self._resolve_source(source)
+        run_provenance = self.provenance
+        if self.provenance.kind == UNKNOWN and source is not None:
+            # Backwards compatibility for surfaces that explicitly select a
+            # provenance kind for a custom adapter. The stored strategy stays
+            # explicit instead of pretending the adapter itself was identified.
+            run_provenance = AdapterProvenance(
+                kind=kind, strategy="explicit_surface_selection", adapter_name=self.provenance.adapter_name
+            )
         self.start()
         conn = self._connect()
         try:
@@ -318,9 +377,16 @@ class JobRunner:
                 "execution": "background",
                 "submitter": submitter,
                 "job_timeout_seconds": self.job_timeout,
-                "source": source,
+                "source": kind,
+                PROVENANCE_META_KEY: run_provenance.as_dict(),
+                "adapter_note": provenance_note(kind, run_provenance.strategy),
             }
             job_meta.update(meta or {})
+            # Callers may add arbitrary details, but cannot overwrite the
+            # adapter-derived source, provenance, or matching caveat.
+            job_meta["source"] = kind
+            job_meta[PROVENANCE_META_KEY] = run_provenance.as_dict()
+            job_meta["adapter_note"] = provenance_note(kind, run_provenance.strategy)
             snap = utcnow()
             with transaction(conn):
                 queued, submitter_active = self._queue_depths(conn, submitter)
@@ -336,7 +402,7 @@ class JobRunner:
                 cur = conn.execute(
                     "INSERT INTO collection_run(source, query, profile, status, started_at, queued_at, "
                     "meta_json) VALUES (?, ?, ?, 'queued', ?, ?, ?)",
-                    (source, query.strip(), profile, snap, snap, json.dumps(job_meta, ensure_ascii=False)),
+                    (kind, query.strip(), profile, snap, snap, json.dumps(job_meta, ensure_ascii=False)),
                 )
                 if cur.lastrowid is None:  # pragma: no cover - sqlite always returns a rowid here
                     raise RuntimeError("failed to allocate a job id")
@@ -347,6 +413,26 @@ class JobRunner:
             self._pending.append((job_id, threading.Event()))
             self._cond.notify()
         return EnqueuedJob(job_id, QUEUED)
+
+    def _resolve_source(self, source: str | None) -> str:
+        """Return the provenance kind to persist, rejecting a mismatched override.
+
+        The adapter is the authority. An override is allowed only when it names a
+        provenance kind and either matches the adapter or the adapter is
+        ``unknown`` (an unregistered injected adapter being run deliberately).
+        Naming ``fixture`` for a live adapter is a hard error, and vice versa,
+        because that is exactly the misattribution this guard exists to stop.
+        """
+        if source is None:
+            return self.provenance.kind
+        if source not in PROVENANCE_KINDS:
+            raise ValueError(f"source must be one of {sorted(PROVENANCE_KINDS)}")
+        if self.provenance.kind not in (UNKNOWN, source):
+            raise ValueError(
+                f"source={source!r} contradicts the configured {self.provenance.kind!r} adapter "
+                f"{self.provenance.adapter_name!r}; the adapter decides provenance"
+            )
+        return source
 
     def _queue_depths(self, conn: sqlite3.Connection, submitter: str | None) -> tuple[int, int]:
         queued = int(
@@ -369,10 +455,23 @@ class JobRunner:
             if run is None:
                 raise UnknownJob(f"job {job_id} not found")
             active = self._is_dispatched(job_id)
+            # Persisted provenance wins for a job this runner may not have
+            # started (e.g. re-read after restart); the live runner is a fallback
+            # only for rows written before provenance was recorded.
+            stored = run["meta"].get(PROVENANCE_META_KEY)
+            provenance = (
+                stored
+                if isinstance(stored, dict) and stored.get("kind")
+                else self.provenance.as_dict()
+            )
+            kind = str(provenance.get("kind") or UNKNOWN)
             return {
                 "job_id": job_id,
                 "status": run["status"],
                 "terminal": run["status"] in TERMINAL_STATUSES,
+                "source": run["source"],
+                "provenance": provenance,
+                "note": provenance_note(kind, str(provenance.get("strategy") or "unspecified")),
                 "dispatched_to_this_runner": active,
                 "worker_id": run["worker_id"],
                 "pages_fetched": run["pages_fetched"],
@@ -507,6 +606,8 @@ class JobRunner:
     def _mark_success(self, conn: sqlite3.Connection, job_id: int, outcome: JobOutcome) -> None:
         run = Repository(conn).get_run(job_id) or {}
         meta = dict(run.get("meta") or {})
+        # Provenance keys written at enqueue are carried over untouched: the
+        # worker must not be able to relabel what the adapter really was.
         meta.update(
             {
                 "batches": run.get("meta", {}).get("batches", 0),
@@ -514,6 +615,14 @@ class JobRunner:
                 "execution": "background",
                 "worker_id": self.worker_id,
             }
+        )
+        meta.setdefault(PROVENANCE_META_KEY, self.provenance.as_dict())
+        meta.setdefault(
+            "adapter_note",
+            provenance_note(
+                str(meta[PROVENANCE_META_KEY].get("kind", UNKNOWN)),
+                str(meta[PROVENANCE_META_KEY].get("strategy") or "unspecified"),
+            ),
         )
         with transaction(conn):
             conn.execute(
@@ -609,6 +718,9 @@ __all__ = [
     "QUEUED",
     "RUNNING",
     "TERMINAL_STATUSES",
+    "FIXTURE",
+    "LIVE",
+    "UNKNOWN",
     "UnknownJob",
     "cancel_job",
     "claim_job",
