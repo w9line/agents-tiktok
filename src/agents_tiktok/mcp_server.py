@@ -15,10 +15,12 @@ never described or recorded as a fixture (and vice versa).
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import sys
 from collections.abc import Callable
 from typing import Any, TextIO
+from urllib.parse import urlsplit
 
 from .async_runner import JobQueueFull, JobRunner
 from .jobs import job_report
@@ -42,29 +44,158 @@ COVERAGE_NOTE = (
     "They do not imply complete TikTok coverage."
 )
 MAX_EVIDENCE_PER_OBJECT = 20
+MAX_INDEX_OBSERVATIONS = 5
+MAX_INDEX_TEXT_CHARS = 1200
+MAX_INDEX_QUERY_CHARS = 500
+MAX_INDEX_URL_CHARS = 2048
+_INDEX_SOURCE_NAMES = {"index", "web_search_index"}
+_INDEX_VIDEO_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}
+_SAFE_PROVENANCE_KINDS = {LIVE, FIXTURE, UNKNOWN, "index"}
+_SAFE_SOURCE_NAMES = {LIVE, FIXTURE, UNKNOWN, "index"}
+
+
+def _safe_source(value: Any) -> str | None:
+    return value if isinstance(value, str) and value in _SAFE_SOURCE_NAMES else None
 
 
 def _safe_provenance(run: dict[str, Any] | None, source: str | None = None) -> dict[str, Any]:
-    meta = run.get("meta", {}) if run else {}
+    meta = run.get("meta", {}) if isinstance(run, dict) else {}
     provenance = meta.get("provenance") if isinstance(meta, dict) else None
-    if not isinstance(provenance, dict) or not provenance.get("kind"):
-        return {"kind": UNKNOWN, "strategy": "not_recorded", "source": source}
-    safe = {
-        key: provenance[key]
-        for key in ("kind", "strategy", "adapter", "native_tiktok_search")
-        if key in provenance
-    }
-    safe["source"] = source or (run.get("source") if run else None)
+    if not isinstance(provenance, dict):
+        return {"kind": UNKNOWN, "strategy": "not_recorded", "source": _safe_source(source)}
+
+    kind = provenance.get("kind")
+    if not isinstance(kind, str) or kind not in _SAFE_PROVENANCE_KINDS:
+        return {"kind": UNKNOWN, "strategy": "not_recorded", "source": _safe_source(source)}
+    safe: dict[str, Any] = {"kind": kind}
+    for key, maximum in (("strategy", 100), ("adapter", 160)):
+        value = provenance.get(key)
+        if isinstance(value, str) and 0 < len(value) <= maximum:
+            safe[key] = value
+    native = provenance.get("native_tiktok_search")
+    if isinstance(native, bool):
+        safe["native_tiktok_search"] = native
+    run_source = run.get("source") if isinstance(run, dict) else None
+    safe["source"] = _safe_source(source) or _safe_source(run_source)
     return safe
+
+
+def _safe_https_url(value: Any, *, tiktok_only: bool = False) -> str | None:
+    """Accept only bounded, credential-free HTTPS URLs with a public DNS host."""
+    if not isinstance(value, str) or not value or len(value) > MAX_INDEX_URL_CHARS:
+        return None
+    if any(ord(char) <= 32 or ord(char) == 127 for char in value) or "\\" in value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+    ):
+        return None
+    try:
+        ascii_host = hostname.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", ascii_host):
+        return None
+    if ascii_host.endswith((".localhost", ".local", ".internal")):
+        return None
+    if tiktok_only and ascii_host not in _INDEX_VIDEO_HOSTS:
+        return None
+    return value
+
+
+def _index_text(value: Any, maximum: int, *, required: bool = False) -> str | None:
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or len(value) > maximum or (required and not value.strip()):
+        return None
+    return value
+
+
+def _index_candidate_metadata(raw: Any) -> tuple[bool, dict[str, Any] | None]:
+    if not isinstance(raw, dict):
+        return False, None
+    imported = raw.get("index_candidate_import")
+    is_candidate = (
+        "index_candidate_import" in raw
+        or raw.get("collection_method") == "offline_index_candidate_import"
+        or (isinstance(raw.get("provenance"), dict) and raw["provenance"].get("kind") == "index")
+    )
+    if not is_candidate:
+        return False, None
+    return True, imported if isinstance(imported, dict) else raw
+
+
+def _safe_index_observations(
+    metadata: dict[str, Any] | None,
+    *,
+    video_url: Any,
+    evidence_ids: list[int],
+) -> list[dict[str, Any]]:
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("index_observations"), list):
+        return []
+    safe_video_url = _safe_https_url(metadata.get("source_video_url"), tiktok_only=True)
+    if safe_video_url is None:
+        safe_video_url = _safe_https_url(video_url, tiktok_only=True)
+    observations: list[dict[str, Any]] = []
+    for observation in metadata["index_observations"][:MAX_INDEX_OBSERVATIONS]:
+        if not isinstance(observation, dict) or observation.get("verified") is not False:
+            continue
+        snippet = _index_text(observation.get("snippet_unverified"), MAX_INDEX_TEXT_CHARS, required=True)
+        query = _index_text(observation.get("query"), MAX_INDEX_QUERY_CHARS, required=True)
+        result_url = _safe_https_url(observation.get("result_url"))
+        title_value = observation.get("title_unverified")
+        title = _index_text(title_value, 500) if title_value is not None else None
+        retrieval_source = observation.get("retrieval_source", "web_search_index")
+        if (
+            snippet is None
+            or query is None
+            or result_url is None
+            or (title_value is not None and title is None)
+            or not isinstance(retrieval_source, str)
+            or retrieval_source not in _INDEX_SOURCE_NAMES
+        ):
+            continue
+        observations.append(
+            {
+                "title": title,
+                "quote": snippet,
+                "query": query,
+                "retrieval_source": retrieval_source,
+                "source_url": result_url,
+                "video_url": safe_video_url,
+                "verification_status": "unverified_search_index_excerpt",
+                "evidence_ids": evidence_ids,
+            }
+        )
+    return observations
 
 
 def _citation(conn: sqlite3.Connection, evidence: dict[str, Any]) -> dict[str, Any]:
     """Return a source citation with the run state that produced it."""
     run = Repository(conn).get_run(int(evidence["run_id"])) if evidence.get("run_id") is not None else None
     provenance = _safe_provenance(run, evidence.get("source"))
-    if provenance.get("kind") == "index" or evidence.get("source") in {"index", "web_search_index"}:
+    raw_video = None
+    if evidence.get("object_type") == "video":
+        row = conn.execute("SELECT raw_json FROM video WHERE id = ?", (evidence.get("object_id"),)).fetchone()
+        try:
+            raw_video = json.loads(row["raw_json"]) if row else None
+        except (TypeError, json.JSONDecodeError):
+            raw_video = None
+    imported_index, _ = _index_candidate_metadata(raw_video)
+    is_index_evidence = provenance.get("kind") == "index" or evidence.get("source") in _INDEX_SOURCE_NAMES
+    if imported_index or is_index_evidence:
         verification = "unverified_index_observation"
-        interpretation = "Search-index text only; TikTok content/page was not verified."
+        interpretation = "Search-index candidate only; TikTok content/page was not verified."
     elif evidence.get("object_type") == "comment":
         verification = "observed_comment_text_not_claim_verified"
         interpretation = "Verbatim source comment; its claims are not independently verified."
@@ -77,9 +208,11 @@ def _citation(conn: sqlite3.Connection, evidence: dict[str, Any]) -> dict[str, A
         "object_id": evidence.get("object_id"),
         "run_id": evidence.get("run_id"),
         "source": evidence.get("source"),
-        "source_url": evidence.get("source_url"),
-        "quote": evidence.get("quote"),
-        "locator": evidence.get("locator"),
+        "source_url": (
+            _safe_https_url(evidence.get("source_url")) if imported_index else evidence.get("source_url")
+        ),
+        "quote": None if imported_index else evidence.get("quote"),
+        "locator": None if imported_index else evidence.get("locator"),
         "captured_at": evidence.get("captured_at"),
         "collection_status": run.get("status") if run else "unknown",
         "provenance": provenance,
@@ -111,6 +244,63 @@ def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
     } | {"provenance": provenance, "meta": {"provenance": provenance}}
 
 
+def _safe_runner_status(status: Any) -> dict[str, Any]:
+    """Project runner status onto a bounded schema; never pass persisted metadata through."""
+    if not isinstance(status, dict):
+        return {}
+    result: dict[str, Any] = {}
+    job_id = status.get("job_id")
+    if isinstance(job_id, int) and not isinstance(job_id, bool) and job_id > 0:
+        result["job_id"] = job_id
+    for key in ("status", "worker_id", "queued_at", "started_at", "finished_at", "heartbeat_at"):
+        value = status.get(key)
+        if isinstance(value, str) and len(value) <= 500:
+            result[key] = value
+    for key in ("terminal", "dispatched_to_this_runner"):
+        value = status.get(key)
+        if isinstance(value, bool):
+            result[key] = value
+    pages = status.get("pages_fetched")
+    if isinstance(pages, int) and not isinstance(pages, bool) and pages >= 0:
+        result["pages_fetched"] = pages
+    error = status.get("error")
+    if isinstance(error, str) and len(error) <= 2000:
+        result["error"] = error
+    source = _safe_source(status.get("source"))
+    if source is not None:
+        result["source"] = source
+    provenance = _safe_provenance(
+        {"source": source, "meta": {"provenance": status.get("provenance")}},
+        source,
+    )
+    result["provenance"] = provenance
+    strategy = provenance.get("strategy")
+    safe_strategy = strategy if isinstance(strategy, str) else None
+    result["note"] = provenance_note(provenance["kind"], safe_strategy)
+    if status.get("execution") == "background":
+        result["execution"] = "background"
+    progress = status.get("progress")
+    if isinstance(progress, dict):
+        safe_progress = {
+            key: value
+            for key, value in progress.items()
+            if key in {"batches_seen", "batches_committed"}
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+            and value >= 0
+        }
+        result["progress"] = safe_progress
+    limits = status.get("limits")
+    if isinstance(limits, dict):
+        safe_limits = {}
+        for key in ("job_timeout_seconds", "max_concurrency"):
+            value = limits.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                safe_limits[key] = value
+        result["limits"] = safe_limits
+    return result
+
+
 def _agent_job_results(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
     """Return compact source-backed results; never serialize author/raw payloads."""
     run = Repository(conn).get_run(run_id)
@@ -125,50 +315,55 @@ def _agent_job_results(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
         video_evidence = [
             row for row in Repository(conn).evidence_for("video", video_id) if row["run_id"] == run_id
         ]
-        citations = [_citation(conn, row) for row in video_evidence[:MAX_EVIDENCE_PER_OBJECT]]
         raw_row = conn.execute("SELECT raw_json FROM video WHERE id = ?", (video_id,)).fetchone()
         try:
             raw = json.loads(raw_row["raw_json"]) if raw_row else {}
         except (TypeError, json.JSONDecodeError):
             raw = {}
-        imported = raw.get("index_candidate_import") if isinstance(raw, dict) else None
-        observations = []
-        if isinstance(imported, dict) and isinstance(imported.get("index_observations"), list):
-            index_evidence = [
-                row
-                for row in Repository(conn).evidence_for("video", video_id)
-                if row.get("source") == "index"
-            ]
-            index_ids = [row["id"] for row in index_evidence[:MAX_EVIDENCE_PER_OBJECT]]
-            for observation in imported["index_observations"][:5]:
-                if not isinstance(observation, dict) or observation.get("verified") is True:
-                    continue
-                snippet = observation.get("snippet_unverified")
-                observations.append(
-                    {
-                        "title": observation.get("title_unverified"),
-                        "quote": snippet[:1200] if isinstance(snippet, str) else None,
-                        "query": observation.get("query"),
-                        "retrieval_source": observation.get("retrieval_source", "web_search_index"),
-                        "source_url": observation.get("result_url"),
-                        "video_url": imported.get("source_video_url", video["url"]),
-                        "verification_status": "unverified_search_index_excerpt",
-                        "evidence_ids": index_ids,
-                    }
-                )
+        imported_index, import_metadata = _index_candidate_metadata(raw)
+        index_evidence = [
+            row
+            for row in Repository(conn).evidence_for("video", video_id)
+            if row.get("source") in _INDEX_SOURCE_NAMES
+        ]
+        index_ids = [int(row["id"]) for row in index_evidence[:MAX_EVIDENCE_PER_OBJECT]]
+        observations = _safe_index_observations(
+            import_metadata,
+            video_url=video["url"],
+            evidence_ids=index_ids,
+        )
         item = {
             "id": video_id,
             "source": video["source"],
             "source_id": video["source_id"],
-            "url": video["url"],
-            "description": None if observations else video["description"],
+            "url": _safe_https_url(video["url"], tiktok_only=True) if imported_index else video["url"],
+            "description": None if imported_index else video["description"],
             "published_at": video["published_at"],
             "collection_status": run["status"],
-            "provenance": _safe_provenance(run),
-            "evidence_ids": video["evidence_ids"],
-            "citations": citations,
+            "provenance": (
+                {
+                    "kind": "index",
+                    "strategy": "web_search_index",
+                    "adapter": "offline_index_candidate_import",
+                    "source": "index",
+                }
+                if imported_index
+                else _safe_provenance(run)
+            ),
+            "evidence_ids": index_ids if imported_index else video["evidence_ids"],
+            "citations": (
+                [_citation(conn, row) for row in video_evidence[:MAX_EVIDENCE_PER_OBJECT]]
+                if not imported_index
+                else [
+                    _citation(conn, row)
+                    for row in video_evidence[:MAX_EVIDENCE_PER_OBJECT]
+                    if row.get("source") in _INDEX_SOURCE_NAMES
+                ]
+            ),
             "comments": [],
         }
+        if imported_index:
+            item["verification_status"] = "unverified_search_index_candidate"
         if observations:
             item["unverified_index_observations"] = observations
         for comment in video["comments"]:
@@ -206,6 +401,7 @@ def _agent_job_results(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
                     "source_id": comment["source_id"],
                     "parent_source_id": comment["parent_source_id"],
                     "quote": comment_citations[0]["quote"] if comment_citations else comment["text"],
+                    "text": comment["text"],
                     "published_at": comment.get("published_at"),
                     "collection_status": run["status"],
                     "evidence_ids": comment["evidence_ids"],
@@ -249,6 +445,7 @@ def _safe_comment_match(conn: sqlite3.Connection, comment: dict[str, Any]) -> di
         "video_url": comment["video_url"],
         "parent_source_id": comment["parent_source_id"],
         "quote": comment["text"],
+        "text": comment["text"],
         "evidence_ids": [citation["evidence_id"] for citation in citations],
         "citations": citations,
     }
@@ -625,7 +822,7 @@ class MCPServer:
             return {
                 **report,
                 "run": _compact_run(report["run"]),
-                "job": self.runner.status(job_id),
+                "job": _safe_runner_status(self.runner.status(job_id)),
             }
 
         if name == "cancel_job":
