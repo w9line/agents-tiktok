@@ -17,6 +17,8 @@ import sys
 import time
 from typing import Any
 
+from agents_tiktok.live_provenance import discovery_router_traces
+
 TERMINAL = {"succeeded", "partial", "failed", "cancelled"}
 
 
@@ -103,13 +105,7 @@ def verify_db(db_path: str, run_id: int) -> dict[str, Any]:
     if provenance.get("strategy") != "browser+index":
         raise RuntimeError(f"unexpected MCP live strategy: {provenance!r}")
 
-    trace_candidates: list[dict[str, Any]] = []
-    for batch in meta.get("batch_meta", []):
-        if not isinstance(batch, dict):
-            continue
-        trace = batch.get("discovery_router")
-        if isinstance(trace, dict):
-            trace_candidates.append(trace)
+    trace_candidates = discovery_router_traces(meta)
     selected = [trace.get("selected_adapter") for trace in trace_candidates]
     if "tiktok" not in selected:
         raise RuntimeError(f"live browser was not the selected discovery adapter: {selected!r}")

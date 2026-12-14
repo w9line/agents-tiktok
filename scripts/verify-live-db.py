@@ -8,6 +8,8 @@ import json
 import sqlite3
 import sys
 
+from agents_tiktok.live_provenance import discovery_router_traces
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -27,11 +29,7 @@ def main() -> int:
         raise RuntimeError(f"incorrect live source/provenance: {run['source']!r} / {provenance!r}")
     if not isinstance(run["query"], str) or not run["query"].strip():
         raise RuntimeError(f"missing persisted query: {run['query']!r}")
-    traces = [
-        batch.get("discovery_router", {})
-        for batch in meta.get("batch_meta", [])
-        if isinstance(batch, dict)
-    ]
+    traces = discovery_router_traces(meta)
     selected = [item.get("selected_adapter") for item in traces]
     if "tiktok" not in selected:
         raise RuntimeError(f"browser adapter was not selected: {selected!r}")
