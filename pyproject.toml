@@ -10,6 +10,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.5"]
 live = ["tokscrape[playwright]==0.5.1"]
+stt = ["faster-whisper>=1.0,<2"]
 
 [project.scripts]
 agents-tiktok = "agents_tiktok.__main__:main"
