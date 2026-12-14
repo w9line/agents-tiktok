@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -106,6 +107,7 @@ def api_server(conn, fixture_path):
     yield base
     httpd.shutdown()
     httpd.server_close()
+    httpd.job_runner.shutdown()  # type: ignore[attr-defined]
     thread.join(timeout=5)
 
 
@@ -115,6 +117,16 @@ def _get(base, path):
             return r.status, json.loads(r.read().decode())
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode())
+
+
+def _wait_job(base, job_id, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, report = _get(base, f"/jobs/{job_id}")
+        if status == 200 and report["job"]["terminal"]:
+            return report
+        time.sleep(0.01)
+    raise AssertionError(f"job {job_id} did not finish")
 
 
 def _post(base, path, payload):
@@ -137,8 +149,11 @@ def test_api_health_and_job_flow(api_server):
 
     status, job = _post(api_server, "/jobs", {"query": "delivery", "profile": "wide"})
     assert status == 202, job
-    assert job["status"] == "succeeded"
-    run_id = job["run_id"]
+    assert job["status"] == "queued"
+    assert job["execution"] == "background"
+    run_id = job["job_id"]
+    report = _wait_job(api_server, run_id)
+    assert report["job"]["status"] == "succeeded"
 
     status, report = _get(api_server, f"/jobs/{run_id}")
     assert status == 200
@@ -170,8 +185,10 @@ def test_api_rejects_bad_input(api_server):
 
 
 def test_api_evidence_drilldown(api_server):
-    _post(api_server, "/jobs", {"query": "q", "profile": "quick"})
-    status, results = _get(api_server, "/jobs/1/results")
+    status, job = _post(api_server, "/jobs", {"query": "q", "profile": "quick"})
+    assert status == 202
+    _wait_job(api_server, job["job_id"])
+    status, results = _get(api_server, f"/jobs/{job['job_id']}/results")
     video = results["videos"][0]
     status, body = _get(api_server, f"/evidence/video/{video['id']}")
     assert status == 200

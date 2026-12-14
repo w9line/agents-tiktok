@@ -25,12 +25,14 @@ Ordered by what blocks the most value.
 5. **Jev vs GigaChat experiment.** Not run. Needs the real LiteLLM alias and
    the typed Jev endpoint discovered first; `/chat/completions` must not be
    assumed.
-6. **Async MCP / job execution.** MCP exposes synchronous fixture-backed
-   search, status/results, corpus and evidence tools. `start_search` blocks
-   while the current adapter runs; neither MCP nor the HTTP job API has a
-   background worker, queue, cancellation or progress streaming. Live comment
-   collection is available only through the separate bounded CLI for a known
-   video ID; video search/discovery remains unimplemented.
+6. **Live search and external job orchestration.** Async MCP and HTTP execution,
+   persisted status/results, cancellation, bounded queue/concurrency and timeouts
+   are implemented for the current fixture-backed adapter. This does not enable
+   live keyword/video search: discovery remains unimplemented. A process-local
+   worker pool is not a distributed queue; restart recovery of queued rows is
+   supported when the service starts, but a worker lost mid-run is not
+   automatically resumed. Live comment collection is available only through
+   the separate bounded CLI for a known video ID.
 7. **UI evidence and browser verification.** The UI and explicit evidence
    graph are implemented. The graph only presents stored API relationships
    (run/result membership, parent comments, returned citations), and is capped

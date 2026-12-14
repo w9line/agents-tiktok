@@ -18,20 +18,37 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .jobs import job_report, run_job
+from .async_runner import EXECUTION_NOTE, JobQueueFull, JobRunner, UnknownJob
+from .jobs import job_report
 from .repository import Repository
 from .sources import SEARCH_PROFILES, SourceAdapter
 
 AdapterFactory = Callable[[], SourceAdapter]
 
 
-def make_handler(conn: sqlite3.Connection, adapter_factory: AdapterFactory) -> type[BaseHTTPRequestHandler]:
+def _sqlite_path(conn: sqlite3.Connection) -> str:
+    row = conn.execute("PRAGMA database_list").fetchone()
+    path = str(row[2]) if row is not None else ""
+    if not path or path == ":memory:":
+        raise ValueError("background jobs require a file-backed SQLite database")
+    return path
+
+
+def make_handler(
+    conn: sqlite3.Connection,
+    adapter_factory: AdapterFactory,
+    runner: JobRunner | None = None,
+) -> type[BaseHTTPRequestHandler]:
     repo = Repository(conn)
+    db_lock = threading.RLock()
+    runner = runner or JobRunner(_sqlite_path(conn), adapter_factory)
+    assert runner is not None
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "agents-tiktok/0.1"
@@ -67,6 +84,10 @@ def make_handler(conn: sqlite3.Connection, adapter_factory: AdapterFactory) -> t
 
         # ------------------------------------------------------------ verbs
         def do_GET(self) -> None:  # noqa: N802
+            with db_lock:
+                self._do_get_locked()
+
+        def _do_get_locked(self) -> None:
             parsed = urlparse(self.path)
             parts = [p for p in parsed.path.split("/") if p]
             qs = parse_qs(parsed.query)
@@ -82,7 +103,7 @@ def make_handler(conn: sqlite3.Connection, adapter_factory: AdapterFactory) -> t
                     report = job_report(conn, int(parts[1]))
                     if report is None:
                         return self._error(404, "job not found")
-                    return self._send(200, report)
+                    return self._send(200, {**report, "job": runner.status(int(parts[1]))})
 
                 if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "results":
                     run_id = int(parts[1])
@@ -106,6 +127,14 @@ def make_handler(conn: sqlite3.Connection, adapter_factory: AdapterFactory) -> t
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if parsed.path.startswith("/jobs/") and parsed.path.endswith("/cancel"):
+                parts = [part for part in parsed.path.split("/") if part]
+                if len(parts) != 3:
+                    return self._error(404, "not found")
+                try:
+                    return self._send(200, runner.cancel(int(parts[1])))
+                except (UnknownJob, ValueError) as exc:
+                    return self._error(404 if isinstance(exc, UnknownJob) else 400, str(exc))
             if parsed.path.rstrip("/") != "/jobs":
                 return self._error(404, "not found")
             try:
@@ -114,13 +143,43 @@ def make_handler(conn: sqlite3.Connection, adapter_factory: AdapterFactory) -> t
                 return self._error(400, str(exc))
             query = body.get("query")
             profile = body.get("profile", "quick")
+            submitter = body.get("submitter")
             if not isinstance(query, str) or not query.strip():
                 return self._error(400, "query is required")
-            if profile not in SEARCH_PROFILES:
+            if not isinstance(profile, str) or profile not in SEARCH_PROFILES:
                 return self._error(400, f"profile must be one of {sorted(SEARCH_PROFILES)}")
-            outcome = run_job(conn, adapter_factory(), query=query.strip(), profile=profile)
-            return self._send(202, outcome.as_dict())
+            if submitter is not None and (not isinstance(submitter, str) or len(submitter) > 128):
+                return self._error(400, "submitter must be a string of at most 128 characters")
+            try:
+                job = runner.enqueue(
+                    query=query.strip(), profile=profile, submitter=submitter, source="fixture"
+                )
+            except JobQueueFull as exc:
+                return self._send(429, {"error": str(exc)})
+            return self._send(
+                202,
+                {
+                    **job.as_dict(),
+                    "execution": "background",
+                    "note": EXECUTION_NOTE,
+                    "limits": {
+                        "max_concurrency": runner.max_concurrency,
+                        "max_queue": runner.max_queue,
+                        "job_timeout_seconds": runner.job_timeout,
+                    },
+                },
+            )
 
+        def do_DELETE(self) -> None:  # noqa: N802
+            parts = [part for part in urlparse(self.path).path.split("/") if part]
+            if len(parts) != 2 or parts[0] != "jobs":
+                return self._error(404, "not found")
+            try:
+                return self._send(200, runner.cancel(int(parts[1])))
+            except (UnknownJob, ValueError) as exc:
+                return self._error(404 if isinstance(exc, UnknownJob) else 400, str(exc))
+
+    Handler.job_runner = runner  # type: ignore[attr-defined]
     return Handler
 
 
@@ -163,10 +222,22 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8080,
     verbose: bool = False,
-) -> HTTPServer:
-    handler = make_handler(conn, adapter_factory)
-    # Sequential request handling avoids concurrent use of the shared SQLite
-    # connection. Run the server loop in a background thread if needed.
-    httpd = HTTPServer((host, port), handler)
+    *,
+    runner: JobRunner | None = None,
+    max_concurrency: int = 2,
+    job_timeout: float = 30.0,
+    max_queue: int = 32,
+) -> ThreadingHTTPServer:
+    job_runner = runner or JobRunner(
+        _sqlite_path(conn),
+        adapter_factory,
+        max_concurrency=max_concurrency,
+        job_timeout=job_timeout,
+        max_queue=max_queue,
+    )
+    job_runner.start()
+    handler = make_handler(conn, adapter_factory, job_runner)
+    httpd = ThreadingHTTPServer((host, port), handler)
     httpd.verbose = verbose  # type: ignore[attr-defined]
+    httpd.job_runner = job_runner  # type: ignore[attr-defined]
     return httpd

@@ -17,10 +17,10 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | SQLite schema with `collection_run`, `video`, `comment`, `evidence`, `finding` | implemented |
 | Transactional batch ingest and deduplication | implemented + tested |
 | Evidence rows with source URL, quote, locator, capture time | implemented + tested |
-| Bounded job profiles (quick / wide / very_deep) and HTTP API | implemented + tested |
+| Bounded job profiles (quick / wide / very_deep) and HTTP API | implemented + tested; requests enqueue background jobs |
 | Bounded live comment/reply collection for a supplied video ID | implemented; unofficial endpoints, incomplete coverage is possible |
 | TikTok video search/discovery | **not implemented** |
-| MCP stdio tools: search, job status/results, corpus, evidence | implemented + tested; fixture-backed and synchronous |
+| MCP stdio tools: async start, job status/cancel/results, corpus, evidence | implemented + tested; fixture-backed, not live TikTok search |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
@@ -54,8 +54,13 @@ uv pip install -e '.[dev]' --python .venv/bin/python
 # serve the fixture-backed API
 .venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 serve --port 8080 --fixture tests/fixtures/tiktok_search.json
 
+# enqueue fixture-backed job; returns immediately with job_id/status
 curl -s -X POST localhost:8080/jobs -d '{"query":"delivery app","profile":"wide"}'
+# poll the returned job_id (for example 1) until job.terminal is true
+curl -s localhost:8080/jobs/1 | jq .job
 curl -s localhost:8080/jobs/1/results | jq .
+# request cooperative cancellation while it is queued or running
+curl -s -X DELETE localhost:8080/jobs/1
 
 # launch the MCP stdio server from a local fixture (for an MCP client)
 .venv/bin/python -m agents_tiktok --db data/corpus.sqlite3 \
@@ -69,10 +74,20 @@ return incomplete data. Network traffic may use the explicitly configured
 proxy or standard proxy environment.
 
 The MCP server implements JSON-RPC 2.0 over newline-delimited stdio and exposes
-`start_search`, `get_job_status`, `get_job_results`, `get_corpus`, and
-`get_evidence`. `start_search` calls the fixture-backed job runner synchronously;
-it does not enqueue background work. Search via `run`, HTTP `serve`, and MCP
-still replay only a local fixture.
+`start_search`, `get_job_status`, `cancel_job`, `get_job_results`, `get_corpus`,
+and `get_evidence`. `start_search` returns a `job_id` immediately; poll status
+until it is terminal before relying on results. HTTP `POST /jobs` does the same,
+`GET /jobs/<id>` reports lifecycle/status, and `DELETE /jobs/<id>` requests
+cooperative cancellation. The in-process worker pool defaults to 2 concurrent
+jobs, 32 queued jobs, a 30-second per-job deadline, and 16 active jobs per
+submitter when supplied. If a source blocks past its deadline, the job is
+reported failed and its bounded worker slot remains occupied until that call
+returns; Python cannot forcibly terminate a running thread. Cancellation is
+observed at adapter/batch boundaries and already committed corpus data remains.
+
+Async lifecycle support does **not** make search live: CLI, HTTP and MCP use
+the local fixture adapter, and TikTok video search/discovery is still
+unimplemented. A background fixture result is not a live TikTok result.
 
 ## Tests
 
@@ -105,8 +120,9 @@ src/agents_tiktok/
   models.py      record dataclasses + content hashing
   repository.py  upserts, dedup, evidence, findings, ingest_batch
   sources.py     fixture adapter + bounded TikTok comment/reply adapter
-  jobs.py        job execution and per-run reports
-  api.py         stdlib HTTP API
+  jobs.py        job execution, cancellation checkpoints and per-run reports
+  async_runner.py bounded in-process queue, workers, status and cancellation
+  api.py         threaded stdlib HTTP API
   mcp_server.py  MCP stdio tools over the same local job/corpus layers
   model_adapters.py  per-comment GigaChat and explicit Jev typed adapters
   __main__.py    CLI

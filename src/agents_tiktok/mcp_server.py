@@ -15,7 +15,8 @@ from collections.abc import Callable
 from typing import Any, TextIO
 
 from .api import _run_results
-from .jobs import job_report, run_job
+from .async_runner import EXECUTION_NOTE, JobQueueFull, JobRunner
+from .jobs import job_report
 from .repository import Repository
 from .sources import SEARCH_PROFILES, SourceAdapter
 
@@ -33,9 +34,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "start_search",
             "description": (
-                "Execute a bounded search job with the configured source adapter and return its report. "
-                "Execution is synchronous and may block until collection finishes; it does not enqueue a "
-                "background job. This CLI ships only a local fixture adapter, not live TikTok access."
+                "Enqueue a bounded background job and return immediately with job_id. "
+                "Poll get_job_status and read results with get_job_results. "
+                "This CLI uses only a local fixture adapter, not live TikTok search."
             ),
             "inputSchema": {
                 "type": "object",
@@ -56,6 +57,19 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": (
                 "Get the persisted status, observed page/evidence counts and coverage note "
                 "for a job."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"job_id": {"type": "integer", "minimum": 1}},
+                "required": ["job_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "cancel_job",
+            "description": (
+                "Request cooperative cancellation for a queued/running job; "
+                "already committed data is retained."
             ),
             "inputSchema": {
                 "type": "object",
@@ -113,11 +127,27 @@ def _tool_definitions() -> list[dict[str, Any]]:
 class MCPServer:
     """Handle MCP JSON-RPC messages over a caller-owned SQLite connection."""
 
-    def __init__(self, conn: sqlite3.Connection, adapter_factory: Callable[[], SourceAdapter]) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        adapter_factory: Callable[[], SourceAdapter],
+        runner: JobRunner | None = None,
+    ) -> None:
         self.conn = conn
         self.repo = Repository(conn)
         self.adapter_factory = adapter_factory
+        database_path = str(conn.execute("PRAGMA database_list").fetchone()[2])
+        if runner is None:
+            if not database_path:
+                raise ValueError("background jobs require a file-backed SQLite database")
+            runner = JobRunner(database_path, adapter_factory)
+        self.runner = runner
+        self.runner.start()
         self.tools = _tool_definitions()
+
+    def close(self) -> None:
+        """Cancel outstanding work and shut down the in-process worker pool."""
+        self.runner.shutdown(drain=True)
 
     @staticmethod
     def _rpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
@@ -164,8 +194,8 @@ class MCPServer:
                     "capabilities": {"tools": {}},
                     "serverInfo": SERVER_INFO,
                     "instructions": (
-                        "Tools operate on the local agents-tiktok corpus. Search runs are synchronous; "
-                        "the bundled CLI requires a local fixture and does not access live TikTok."
+                        "Tools operate on the local agents-tiktok corpus. start_search enqueues background "
+                        "fixture-backed work; poll job status. This CLI does not access live TikTok search."
                     ),
                 },
             }
@@ -197,13 +227,21 @@ class MCPServer:
                 raise ValueError("query must be a non-empty string")
             if not isinstance(profile, str) or profile not in SEARCH_PROFILES:
                 raise ValueError(f"profile must be one of {sorted(SEARCH_PROFILES)}")
-            outcome = run_job(self.conn, self.adapter_factory(), query=query.strip(), profile=profile)
-            report = job_report(self.conn, outcome.run_id)
-            assert report is not None
+            try:
+                job = self.runner.enqueue(
+                    query=query.strip(), profile=profile, source="fixture", submitter="mcp"
+                )
+            except JobQueueFull:
+                raise
             return {
-                **report,
-                "execution": "synchronous",
-                "note": "The bundled MCP CLI is fixture-backed; this result is not from live TikTok.",
+                **job.as_dict(),
+                "execution": "background",
+                "note": EXECUTION_NOTE,
+                "limits": {
+                    "max_concurrency": self.runner.max_concurrency,
+                    "max_queue": self.runner.max_queue,
+                    "job_timeout_seconds": self.runner.job_timeout,
+                },
             }
 
         if name == "get_job_status":
@@ -212,7 +250,12 @@ class MCPServer:
             report = job_report(self.conn, job_id)
             if report is None:
                 raise ValueError(f"job {job_id} not found")
-            return report
+            return {**report, "job": self.runner.status(job_id)}
+
+        if name == "cancel_job":
+            self._only_fields(args, {"job_id"})
+            job_id = self._positive_int(args, "job_id")
+            return self.runner.cancel(job_id)
 
         if name == "get_job_results":
             self._only_fields(args, {"job_id"})
@@ -291,3 +334,4 @@ def serve_stdio(
         if response is not None:
             writer.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
             writer.flush()
+    server.close()

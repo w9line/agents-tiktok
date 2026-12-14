@@ -40,17 +40,23 @@ The existing backend implements every route consumed by the interface:
 
 - `GET /health`
 - `GET /jobs?limit=100`
-- `GET /jobs/{id}`
+- `GET /jobs/{id}` (run report plus asynchronous runner status)
+- `DELETE /jobs/{id}` (cooperative cancel request)
 - `GET /jobs/{id}/results`
 - `GET /evidence/comment/{id}` (only to display citations actually recorded)
 - `GET /findings`
 - `POST /jobs` with `{ "query": string, "profile": "quick" | "wide" | "very_deep" }`
 
-No backend route additions are needed. The frontend expects the existing
-result response shape (`videos[]`, each with `id`, `source`, `url`, `comments[]`
-and `evidence_ids[]`); findings include their `evidence[]`. If an endpoint
-fails, its panel displays the endpoint and error. Empty responses are displayed
-as empty, never filled with sample discoveries.
+`POST /jobs` responds immediately with `{ job_id, status: "queued" }`. The UI
+polls status and refreshes results on completion; queued/running runs include a
+Cancel job control. These jobs are fixture-backed and do not imply live TikTok
+search.
+
+The frontend expects the existing result response shape (`videos[]`, each with
+`id`, `source`, `url`, `comments[]` and `evidence_ids[]`); findings include
+their `evidence[]`. If an endpoint fails, its panel displays the endpoint and
+error. Empty responses are displayed as empty, never filled with sample
+discoveries.
 
 The graph view shows at most 120 nodes to keep dense runs legible; the complete
 stored video/comment list remains in the results section. Edges are limited to

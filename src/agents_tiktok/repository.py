@@ -87,20 +87,36 @@ class Repository:
         error: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> None:
-        if status not in ("succeeded", "failed", "partial"):
+        if status not in ("succeeded", "failed", "partial", "cancelled"):
             raise ValueError(f"invalid terminal status: {status}")
         existing = self.conn.execute(
-            "SELECT meta_json FROM collection_run WHERE id = ?", (run_id,)
+            "SELECT meta_json, status FROM collection_run WHERE id = ?", (run_id,)
         ).fetchone()
-        merged_meta = json.loads(existing[0] or "{}") if existing else {}
+        if existing and existing["status"] in ("succeeded", "failed", "partial", "cancelled"):
+            return  # A timed-out late worker must not overwrite its terminal row.
+        merged_meta = json.loads(existing["meta_json"] or "{}") if existing else {}
         if meta is not None:
             merged_meta.update(meta)
         merged_meta["pages_fetched"] = pages_fetched
         with transaction(self.conn):
             self.conn.execute(
                 "UPDATE collection_run SET status = ?, finished_at = ?, pages_fetched = ?, error = ?, "
-                "meta_json = ? WHERE id = ?",
+                "meta_json = ? WHERE id = ? AND status = 'running'",
                 (status, utcnow(), pages_fetched, error, json.dumps(merged_meta, ensure_ascii=False), run_id),
+            )
+
+    def update_progress(self, run_id: int, *, pages_fetched: int, meta: dict[str, Any]) -> None:
+        """Persist bounded progress metadata without replacing the run's setup meta."""
+        row = self.conn.execute("SELECT meta_json FROM collection_run WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            return
+        merged = json.loads(row["meta_json"] or "{}")
+        merged.update(meta)
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE collection_run SET pages_fetched = ?, heartbeat_at = ?, meta_json = ? "
+                "WHERE id = ? AND status = 'running'",
+                (pages_fetched, utcnow(), json.dumps(merged, ensure_ascii=False), run_id),
             )
 
     def get_run(self, run_id: int) -> dict[str, Any] | None:

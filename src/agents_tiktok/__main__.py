@@ -85,6 +85,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         pass
     finally:
         httpd.server_close()
+        httpd.job_runner.shutdown()  # type: ignore[attr-defined]
     return 0
 
 

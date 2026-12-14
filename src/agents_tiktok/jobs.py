@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from .models import CollectionBatch
 from .repository import IngestStats, Repository
 from .sources import SEARCH_PROFILES, SourceAdapter
+
+
+class JobCancelled(Exception):
+    """Internal signal used to stop a cooperative background job."""
 
 
 @dataclass
@@ -41,18 +46,20 @@ def run_job(
     query: str,
     profile: str = "quick",
     meta: dict[str, Any] | None = None,
+    run_id: int | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> JobOutcome:
     """Execute one search job end to end.
 
-    A failing batch does not discard batches already committed: the run is
-    marked ``partial`` and the error is recorded. A failure before any batch
-    commits marks the run ``failed``.
+    ``run_id`` lets a background runner use the already-enqueued collection row,
+    so the job ID is also the evidence/results ID. ``cancelled`` is checked at
+    adapter and batch boundaries; committed batches are retained on cancel.
     """
     if profile not in SEARCH_PROFILES:
         raise ValueError(f"unknown profile: {profile}; expected one of {sorted(SEARCH_PROFILES)}")
 
     repo = Repository(conn)
-    run_id = repo.start_run(adapter.name, query, profile, meta=meta)
+    run_id = run_id if run_id is not None else repo.start_run(adapter.name, query, profile, meta=meta)
     totals = {
         "videos_inserted": 0,
         "videos_updated": 0,
@@ -67,19 +74,43 @@ def run_job(
     error: str | None = None
     batch_errors: list[str] = []
     batch_meta: list[dict[str, Any]] = []
+    was_cancelled = False
+
+    def check_cancelled() -> bool:
+        return cancelled is not None and cancelled()
 
     try:
+        if check_cancelled():
+            raise JobCancelled("cancelled by request")
         batches: list[CollectionBatch] = adapter.search(query, profile)
+        if check_cancelled():
+            raise JobCancelled("cancelled by request")
+    except JobCancelled as exc:
+        was_cancelled = True
+        error = str(exc)
+        batches = []
     except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
-        repo.finish_run(run_id, "failed", error=f"{type(exc).__name__}: {exc}")
-        return JobOutcome(run_id, "failed", IngestStats(), 0, f"{type(exc).__name__}: {exc}")
+        if check_cancelled():
+            was_cancelled = True
+            error = "cancelled by request"
+            batches = []
+        else:
+            repo.finish_run(run_id, "failed", error=f"{type(exc).__name__}: {exc}")
+            return JobOutcome(run_id, "failed", IngestStats(), 0, f"{type(exc).__name__}: {exc}")
 
     for batch in batches:
-        # Record observed source coverage before persistence. A database failure
-        # must not erase the pages/cursors that were already fetched.
+        if check_cancelled():
+            was_cancelled = True
+            error = "cancelled by request; committed batches were kept"
+            break
         pages += batch.pages_fetched
         batch_meta.append(batch.meta)
         batch_errors.extend(batch.errors)
+        repo.update_progress(
+            run_id,
+            pages_fetched=pages,
+            meta={"batches_seen": len(batch_meta), "batches_committed": committed_batches},
+        )
         try:
             stats = repo.ingest_batch(run_id, batch)
         except Exception as exc:  # noqa: BLE001
@@ -88,8 +119,15 @@ def run_job(
         for key, value in stats.as_dict().items():
             totals[key] += value
         committed_batches += 1
+        repo.update_progress(
+            run_id,
+            pages_fetched=pages,
+            meta={"batches_seen": len(batch_meta), "batches_committed": committed_batches},
+        )
 
-    if error is not None:
+    if was_cancelled:
+        status = "cancelled"
+    elif error is not None:
         status = "partial" if committed_batches else "failed"
     elif batch_errors:
         status = "partial"
@@ -107,6 +145,7 @@ def run_job(
             "profile": profile,
             "batch_meta": batch_meta,
             "batch_errors": batch_errors,
+            "stats": totals,
         },
     )
     return JobOutcome(run_id, status, IngestStats(**totals), pages, error)
