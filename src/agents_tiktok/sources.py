@@ -33,6 +33,7 @@ JsonFetcher = Callable[[str, str, float], dict[str, Any]]
 SEARCH_PROFILES: dict[str, dict[str, int]] = {
     "quick": {
         "max_pages": 1,
+        "max_query_terms": 14,
         "page_size": 10,
         "max_comments_per_video": 20,
         "max_comment_pages": 1,
@@ -42,6 +43,7 @@ SEARCH_PROFILES: dict[str, dict[str, int]] = {
     },
     "wide": {
         "max_pages": 5,
+        "max_query_terms": 24,
         "page_size": 20,
         "max_comments_per_video": 100,
         "max_comment_pages": 5,
@@ -51,6 +53,7 @@ SEARCH_PROFILES: dict[str, dict[str, int]] = {
     },
     "very_deep": {
         "max_pages": 20,
+        "max_query_terms": 32,
         "page_size": 30,
         "max_comments_per_video": 300,
         "max_comment_pages": 15,

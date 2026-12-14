@@ -588,6 +588,10 @@ class IndexDiscoveryAdapter:
     """
 
     name = "tiktok_index"
+    # This adapter sends the literal hashtag string to a public web search
+    # index; it does not claim or call TikTok's dedicated hashtag API.
+    supports_literal_hashtag_search = True
+    supports_expanded_phrase_search = True
 
     def __init__(
         self,
@@ -735,14 +739,14 @@ def build_discovery_router(
     limit: int = 10,
     timeout: float = 12.0,
     **browser_options: Any,
-) -> DiscoveryAdapterRouter:
+) -> SourceAdapter:
     """Assemble the live failover route: browser search first, index second.
 
     ``--live`` opts callers into this route; fixture, MCP and non-live routes stay
     unchanged (D10). The browser adapter raises a typed refusal (HTTP 403/CAPTCHA)
-    instead of returning an empty batch, so a blocked query fails over to the index
-    rather than being recorded as a zero-result success. ``retry_delay_seconds``
-    is the initial delay; backoff doubles it up to ``MAX_RETRY_DELAY_SECONDS``.
+    instead of returning an empty batch, so the router fails over to the index.
+    The bounded query-expansion wrapper runs one configured seed search, then
+    index-capable variants under the selected profile's term budget.
     """
     if not browser and not index:
         raise ValueError("at least one discovery source must be enabled")
@@ -763,8 +767,11 @@ def build_discovery_router(
     names = [adapter.name for adapter in adapters]
     if len(set(names)) != len(names):
         raise ValueError(f"discovery adapter names must be unique: {names}")
-    return DiscoveryAdapterRouter(
+    router = DiscoveryAdapterRouter(
         adapters,
         max_retries_per_adapter=max_retries_per_adapter,
         retry_delay_seconds=retry_delay_seconds,
     )
+    from .query_expansion import QueryExpansionAdapter
+
+    return QueryExpansionAdapter(router)

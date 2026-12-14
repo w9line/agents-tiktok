@@ -105,9 +105,14 @@ def classify_adapter(adapter: SourceAdapter) -> tuple[str, str]:
     """Return ``(kind, strategy)`` for one adapter instance.
 
     Detection is by class identity where possible, so a subclass of the browser
-    adapter is still ``live``; anything unrecognised is ``unknown`` rather than
-    being optimistically called live or conservatively called fixture.
+    adapter is still ``live``. Search decorators preserve provenance from the
+    route they wrap; anything unrecognised is ``unknown`` rather than being
+    optimistically called live or conservatively called fixture.
     """
+    wrapped = getattr(adapter, "inner_adapter", None)
+    if wrapped is not None and callable(getattr(wrapped, "search", None)):
+        return classify_adapter(wrapped)
+
     from . import browser, discovery_router
     from .sources import FixtureTransport, TikTokAdapter
 

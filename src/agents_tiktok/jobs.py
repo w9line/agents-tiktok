@@ -242,6 +242,10 @@ def _analyze_item(
 class JobCancelled(Exception):
     """Internal signal used to stop a cooperative background job."""
 
+    def __init__(self, message: str, *, pages_fetched: int = 0) -> None:
+        super().__init__(message)
+        self.pages_fetched = pages_fetched
+
 
 @dataclass
 class JobOutcome:
@@ -329,16 +333,38 @@ def run_job(
     batch_errors: list[str] = []
     batch_meta: list[dict[str, Any]] = []
     discovery_reports: list[dict[str, Any]] = []
+    query_expansion_reports: list[dict[str, Any]] = []
     was_cancelled = False
     analyzed_comment_ids: set[int] = set()
 
     def check_cancelled() -> bool:
         return cancelled is not None and cancelled()
 
+    def report_search_progress(progress: dict[str, Any]) -> None:
+        if check_cancelled():
+            pages_observed = progress.get("pages_fetched", 0)
+            observed_pages = (
+                pages_observed
+                if isinstance(pages_observed, int) and not isinstance(pages_observed, bool)
+                else 0
+            )
+            raise JobCancelled("cancelled by request", pages_fetched=observed_pages)
+        observed = progress.get("pages_fetched", 0)
+        repo.update_progress(
+            run_id,
+            pages_fetched=observed if isinstance(observed, int) and not isinstance(observed, bool) else 0,
+            meta={"query_expansion_progress": progress},
+        )
+
+    batches: list[CollectionBatch] = []
     try:
         if check_cancelled():
             raise JobCancelled("cancelled by request")
-        batches: list[CollectionBatch] = adapter.search(query, profile)
+        search_with_progress: Any = getattr(adapter, "search_with_progress", None)
+        if callable(search_with_progress):
+            batches = list(search_with_progress(query, profile, progress_callback=report_search_progress))
+        else:
+            batches = adapter.search(query, profile)
         if check_cancelled():
             raise JobCancelled("cancelled by request")
     except DiscoveryError as exc:
@@ -361,6 +387,7 @@ def run_job(
     except JobCancelled as exc:
         was_cancelled = True
         error = str(exc)
+        pages = exc.pages_fetched
         batches = []
     except Exception as exc:  # noqa: BLE001 - recorded, not swallowed
         if check_cancelled():
@@ -382,7 +409,11 @@ def run_job(
         pages += batch.pages_fetched
         route_trace = batch.meta.get("discovery_router", {})
         pages += int(route_trace.get("pages_fetched_failed_attempts", 0))
-        batch_meta.append(batch.meta)
+        batch_metadata = dict(batch.meta)
+        query_expansion_report = batch_metadata.pop("query_expansion", None)
+        if isinstance(query_expansion_report, dict):
+            query_expansion_reports.append(query_expansion_report)
+        batch_meta.append(batch_metadata)
         batch_errors.extend(batch.errors)
         discovery_report = batch.meta.get("discovery")
         if isinstance(discovery_report, dict):
@@ -453,6 +484,10 @@ def run_job(
     }
     if discovery_reports:
         run_meta["discovery_reports"] = discovery_reports
+    if query_expansion_reports:
+        run_meta["query_expansion"] = (
+            query_expansion_reports[0] if len(query_expansion_reports) == 1 else query_expansion_reports
+        )
     collected_comment_count = int(
         conn.execute(
             "SELECT COUNT(DISTINCT object_id) FROM evidence "

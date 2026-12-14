@@ -385,9 +385,11 @@ def test_http_async_live_fallback_keeps_partial_provenance(tmp_path):
             report = json.loads(response.read())
         assert report["run"]["source"] == "live"
         assert report["run"]["status"] == "partial"
-        trace = report["run"]["meta"]["batch_meta"][0]["discovery_router"]
+        expansion = report["run"]["meta"]["query_expansion"]
+        trace = expansion["terms"][0]["source_meta"][0]["discovery_router"]
         assert trace["fallback_used"] is True
         assert trace["selected_adapter"] == "tiktok_index"
+        assert expansion["terms_completed"] == 14
         assert "fallback used" in report["run"]["error"]
     finally:
         httpd.shutdown()

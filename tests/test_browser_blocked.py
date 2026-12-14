@@ -144,13 +144,15 @@ def test_actual_browser_403_routes_to_real_index_adapter_and_marks_partial(conn,
 
     assert outcome.status == "partial"
     assert outcome.stats.videos_inserted == 1
-    assert outcome.pages_fetched == 1
-    assert index_backend.calls == 1
+    assert outcome.pages_fetched == 14  # seed/fallback + expanded phrases + literal hashtag searches
+    assert index_backend.calls == 14
     assert "HTTP 403" in (outcome.error or "")
     report = job_report(conn, outcome.run_id)
     assert report is not None
-    trace = report["run"]["meta"]["batch_meta"][0]["discovery_router"]
+    expansion = report["run"]["meta"]["query_expansion"]
+    trace = expansion["terms"][0]["source_meta"][0]["discovery_router"]
     assert trace["selected_adapter"] == "tiktok_index"
+    assert expansion["terms_completed"] == 14
     assert [(item["adapter"], item["status"]) for item in trace["attempts"]] == [
         ("tiktok", "failed"),
         ("tiktok_index", "selected"),

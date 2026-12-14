@@ -29,6 +29,7 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Search-index video discovery (Bing, DuckDuckGo, Brave) | implemented; bounded; challenges/errors are unavailable, never success |
 | Optional Tokscrape browser search and top-level comments | implemented; bounded live route with recorded errors/coverage |
 | Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; `--live` uses browser then search-index fallback |
+| Bilingual phrase/hashtag query expansion with term provenance and profile budgets | implemented for `--live`; unsupported hashtag routes stay explicit |
 | MCP stdio tools: async start, job status/cancel/results, corpus, evidence | implemented + tested; explicit `--live` or `--fixture`; adapter-derived provenance |
 | Saved periodic searches with SQLite next-run state, deduplicated dispatch and run journal | implemented + tested; MCP create/list/toggle/run/history; adapter-bound |
 | Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; optional job wiring persists advisory results and errors |
@@ -41,8 +42,12 @@ adapter if the browser is refused or returns an unusable response. It records
 bounded retry/fallback attempts and page counts. Any indexed video hits are marked
 `partial`, even when every index request succeeds, because search results may be
 stale or incomplete and the video pages are not checked. The route retains its
-own index source and raw title/snippet; it does not invent comments or replace failed browser data. Fixture
-jobs, MCP, and the standalone `discover` command remain separate.
+own index source and raw title/snippet; it does not invent comments or replace failed browser data.
+Fixture jobs and standalone `discover` remain unexpanded; live MCP/HTTP jobs use
+the same wrapped live route. Live jobs expand into bilingual phrase and hashtag
+terms under profile budgets; every term/result is source-linked and unsupported
+hashtag routing is not converted into a phrase query. See [query expansion and
+provenance](docs/QUERY_EXPANSION.md).
 
 ## Quick start
 

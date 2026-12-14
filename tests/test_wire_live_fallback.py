@@ -113,15 +113,16 @@ def test_robot_live_sample_keeps_browser_results_and_9_comments(conn):
         query="robot",
     )
 
-    assert outcome.status == "succeeded"
+    assert outcome.status == "partial"  # configured route has no literal hashtag handler
     assert outcome.stats.videos_inserted == 3
     assert outcome.stats.comments_inserted == 9
-    assert browser.calls == 1
+    assert outcome.pages_fetched == 12
+    assert browser.calls == 12
     assert index.calls == 0
     report = job_report(conn, outcome.run_id)
-    trace = report["run"]["meta"]["batch_meta"][0]["discovery_router"]
-    assert trace["selected_adapter"] == "tiktok"
-    assert trace["fallback_used"] is False
+    expansion = report["run"]["meta"]["query_expansion"]
+    assert expansion["terms_completed"] == 14
+    assert sum(term["status"] == "unavailable" for term in expansion["terms"]) == 2
     persisted = conn.execute("SELECT source_id, raw_json FROM video ORDER BY source_id").fetchall()
     assert [row["source_id"] for row in persisted] == ["1", "2", "3"]
     assert all(json.loads(row["raw_json"])["collector"]["library"] == "tokscrape" for row in persisted)
@@ -141,20 +142,21 @@ def test_403_is_distinct_from_empty_and_fails_over_to_index(conn):
         ),
         query="AI router",
     )
-    assert index.calls == 1
-    assert browser.calls == 1
+    assert index.calls == 12
+    assert browser.calls == 12
     assert outcome.status == "partial"
     assert outcome.stats.videos_inserted == 2
     assert outcome.stats.comments_inserted == 0
     assert "fallback used" in (outcome.error or "")
     assert "HTTP 403" in (outcome.error or "")
 
-    trace = job_report(conn, outcome.run_id)["run"]["meta"]["batch_meta"][0]["discovery_router"]
+    expansion = job_report(conn, outcome.run_id)["run"]["meta"]["query_expansion"]
+    trace = expansion["terms"][0]["source_meta"][0]["discovery_router"]
     assert trace["selected_adapter"] == "tiktok_index"
     assert trace["fallback_used"] is True
     statuses = [(a["adapter"], a["status"], a.get("retryable")) for a in trace["attempts"]]
     assert statuses == [
-        ("tiktok", "failed", False),  # HTTP 403 is a refusal, not a transient network failure
+        ("tiktok", "failed", False),
         ("tiktok_index", "selected", None),
     ]
 

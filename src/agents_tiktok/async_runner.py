@@ -163,6 +163,25 @@ class BatchCheckpoint:
         self._hook()
         return self._adapter.search(query, profile)
 
+    def search_with_progress(self, query: str, profile: str, *, progress_callback):
+        self._hook()
+        search = getattr(self._adapter, "search_with_progress", None)
+        if not callable(search):
+            return self._adapter.search(query, profile)
+
+        def checkpoint(progress: dict[str, Any]) -> None:
+            try:
+                self._hook()
+            except JobCancelled as exc:
+                pages = progress.get("pages_fetched", 0)
+                exc.pages_fetched = pages if isinstance(pages, int) and not isinstance(pages, bool) else 0
+                raise
+            progress_callback(progress)
+
+        result = search(query, profile, progress_callback=checkpoint)
+        self._hook()
+        return result
+
 
 def claim_job(conn: sqlite3.Connection, job_id: int, worker_id: str) -> bool:
     """Atomically move one ``queued`` job to ``running`` for this worker.
