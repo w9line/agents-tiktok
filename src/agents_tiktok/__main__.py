@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .api import serve
+from .comment_backfill import BackfillLimits, TikTokCommentBackfill
 from .db import connect, init_db
 from .discovery import BACKEND_FACTORIES, IndexDiscoveryAdapter, build_discovery_router
 from .hashtag import TikTokHashtagAdapter
@@ -122,6 +123,35 @@ def cmd_collect_video(args: argparse.Namespace) -> int:
     outcome = run_job(conn, adapter, query=args.video_id, profile=args.profile)
     print(json.dumps(outcome.as_dict(), indent=2, ensure_ascii=False))
     return 0 if outcome.status in ("succeeded", "partial") else 1
+
+
+def cmd_comment_backfill(args: argparse.Namespace) -> int:
+    """Operator-only, explicit-live backfill of comments for stored TikTok videos."""
+    conn = _open(args.db)
+    limits = BackfillLimits(
+        max_api_pages=args.max_api_pages,
+        max_total_comments=args.max_total_comments,
+        max_elapsed_seconds=args.max_elapsed_seconds,
+        max_comments_per_video=args.max_comments_per_video,
+        max_pages_per_video=args.max_pages_per_video,
+        page_size=args.page_size,
+        min_request_interval=args.min_request_interval,
+        request_timeout=args.timeout,
+    )
+    try:
+        report = TikTokCommentBackfill(
+            conn,
+            limits=limits,
+            checkpoint_path=args.checkpoint,
+            timeout=args.timeout,
+        ).run()
+    except (ValueError, RuntimeError) as exc:
+        print(json.dumps({"status": "failed", "error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    print(json.dumps(report.as_dict(), indent=2, ensure_ascii=False))
+    return 0 if report.status == "succeeded" else 1
 
 
 def cmd_collect_hashtag(args: argparse.Namespace) -> int:
@@ -285,6 +315,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--proxy", default=os.environ.get("TIKTOK_PROXY_URL"), help="HTTP(S) proxy (or TIKTOK_PROXY_URL)"
     )
     s.set_defaults(func=cmd_collect_video)
+
+    s = sub.add_parser(
+        "comment-backfill",
+        help="backfill comments from public TikTok pages for already-stored TikTok videos",
+    )
+    s.add_argument(
+        "--live", action="store_true", required=True, help="explicit opt-in to live TikTok API reads"
+    )
+    s.add_argument("--checkpoint", help="checkpoint JSON path (default: next to the SQLite database)")
+    s.add_argument("--max-api-pages", type=int, default=620)
+    s.add_argument("--max-total-comments", type=int, default=30000)
+    s.add_argument("--max-elapsed-seconds", type=float, default=1800.0)
+    s.add_argument("--max-comments-per-video", type=int, default=1000)
+    s.add_argument("--max-pages-per-video", type=int, default=20)
+    s.add_argument("--page-size", type=int, default=20)
+    s.add_argument("--min-request-interval", type=float, default=1.0)
+    s.add_argument("--timeout", type=float, default=15.0)
+    s.set_defaults(func=cmd_comment_backfill)
 
     s = sub.add_parser(
         "collect-hashtag",
