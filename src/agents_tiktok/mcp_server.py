@@ -20,7 +20,6 @@ import sys
 from collections.abc import Callable
 from typing import Any, TextIO
 
-from .api import _run_results
 from .async_runner import JobQueueFull, JobRunner
 from .jobs import job_report
 from .provenance import (
@@ -42,6 +41,225 @@ COVERAGE_NOTE = (
     "Corpus counts and matches describe only records actually stored. "
     "They do not imply complete TikTok coverage."
 )
+MAX_EVIDENCE_PER_OBJECT = 20
+
+
+def _safe_provenance(run: dict[str, Any] | None, source: str | None = None) -> dict[str, Any]:
+    meta = run.get("meta", {}) if run else {}
+    provenance = meta.get("provenance") if isinstance(meta, dict) else None
+    if not isinstance(provenance, dict) or not provenance.get("kind"):
+        return {"kind": UNKNOWN, "strategy": "not_recorded", "source": source}
+    safe = {
+        key: provenance[key]
+        for key in ("kind", "strategy", "adapter", "native_tiktok_search")
+        if key in provenance
+    }
+    safe["source"] = source or (run.get("source") if run else None)
+    return safe
+
+
+def _citation(conn: sqlite3.Connection, evidence: dict[str, Any]) -> dict[str, Any]:
+    """Return a source citation with the run state that produced it."""
+    run = Repository(conn).get_run(int(evidence["run_id"])) if evidence.get("run_id") is not None else None
+    provenance = _safe_provenance(run, evidence.get("source"))
+    if provenance.get("kind") == "index" or evidence.get("source") in {"index", "web_search_index"}:
+        verification = "unverified_index_observation"
+        interpretation = "Search-index text only; TikTok content/page was not verified."
+    elif evidence.get("object_type") == "comment":
+        verification = "observed_comment_text_not_claim_verified"
+        interpretation = "Verbatim source comment; its claims are not independently verified."
+    else:
+        verification = "observed_source_content_not_independently_verified"
+        interpretation = "Captured source content; derived claims are not independently verified."
+    return {
+        "evidence_id": evidence.get("id"),
+        "object_type": evidence.get("object_type"),
+        "object_id": evidence.get("object_id"),
+        "run_id": evidence.get("run_id"),
+        "source": evidence.get("source"),
+        "source_url": evidence.get("source_url"),
+        "quote": evidence.get("quote"),
+        "locator": evidence.get("locator"),
+        "captured_at": evidence.get("captured_at"),
+        "collection_status": run.get("status") if run else "unknown",
+        "provenance": provenance,
+        "verification_status": verification,
+        "interpretation": interpretation,
+    }
+
+
+def _citations(conn: sqlite3.Connection, object_type: str, object_id: int) -> list[dict[str, Any]]:
+    rows = Repository(conn).evidence_for(object_type, object_id)
+    rows.sort(key=lambda row: int(row.get("id") or 0), reverse=True)
+    return [_citation(conn, row) for row in rows[:MAX_EVIDENCE_PER_OBJECT]]
+
+
+def _compact_run(run: dict[str, Any]) -> dict[str, Any]:
+    provenance = _safe_provenance(run)
+    return {
+        key: run.get(key)
+        for key in (
+            "id",
+            "source",
+            "query",
+            "profile",
+            "status",
+            "started_at",
+            "finished_at",
+            "pages_fetched",
+        )
+    } | {"provenance": provenance, "meta": {"provenance": provenance}}
+
+
+def _agent_job_results(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
+    """Return compact source-backed results; never serialize author/raw payloads."""
+    run = Repository(conn).get_run(run_id)
+    if run is None:
+        raise ValueError(f"job {run_id} not found")
+    from .api import _run_results
+
+    base = _run_results(conn, run_id)
+    videos: list[dict[str, Any]] = []
+    for video in base["videos"]:
+        video_id = int(video["id"])
+        video_evidence = [
+            row for row in Repository(conn).evidence_for("video", video_id) if row["run_id"] == run_id
+        ]
+        citations = [_citation(conn, row) for row in video_evidence[:MAX_EVIDENCE_PER_OBJECT]]
+        raw_row = conn.execute("SELECT raw_json FROM video WHERE id = ?", (video_id,)).fetchone()
+        try:
+            raw = json.loads(raw_row["raw_json"]) if raw_row else {}
+        except (TypeError, json.JSONDecodeError):
+            raw = {}
+        imported = raw.get("index_candidate_import") if isinstance(raw, dict) else None
+        observations = []
+        if isinstance(imported, dict) and isinstance(imported.get("index_observations"), list):
+            index_evidence = [
+                row
+                for row in Repository(conn).evidence_for("video", video_id)
+                if row.get("source") == "index"
+            ]
+            index_ids = [row["id"] for row in index_evidence[:MAX_EVIDENCE_PER_OBJECT]]
+            for observation in imported["index_observations"][:5]:
+                if not isinstance(observation, dict) or observation.get("verified") is True:
+                    continue
+                snippet = observation.get("snippet_unverified")
+                observations.append(
+                    {
+                        "title": observation.get("title_unverified"),
+                        "quote": snippet[:1200] if isinstance(snippet, str) else None,
+                        "query": observation.get("query"),
+                        "retrieval_source": observation.get("retrieval_source", "web_search_index"),
+                        "source_url": observation.get("result_url"),
+                        "video_url": imported.get("source_video_url", video["url"]),
+                        "verification_status": "unverified_search_index_excerpt",
+                        "evidence_ids": index_ids,
+                    }
+                )
+        item = {
+            "id": video_id,
+            "source": video["source"],
+            "source_id": video["source_id"],
+            "url": video["url"],
+            "description": None if observations else video["description"],
+            "published_at": video["published_at"],
+            "collection_status": run["status"],
+            "provenance": _safe_provenance(run),
+            "evidence_ids": video["evidence_ids"],
+            "citations": citations,
+            "comments": [],
+        }
+        if observations:
+            item["unverified_index_observations"] = observations
+        for comment in video["comments"]:
+            evidence_id = comment["evidence_ids"][0] if comment["evidence_ids"] else None
+            evidence_row = (
+                conn.execute("SELECT * FROM evidence WHERE id = ?", (evidence_id,)).fetchone()
+                if evidence_id
+                else None
+            )
+            comment_citations = [_citation(conn, dict(evidence_row))] if evidence_row else []
+            safe_analyses = [
+                {
+                    key: analysis[key]
+                    for key in (
+                        "id",
+                        "provider",
+                        "model",
+                        "prompt_version",
+                        "status",
+                        "decision",
+                        "score",
+                        "confidence",
+                        "rationale",
+                        "evidence_quote",
+                        "source_evidence_id",
+                    )
+                    if key in analysis
+                }
+                | {"verification_status": "model_output_not_independently_verified"}
+                for analysis in comment["analysis"][:10]
+            ]
+            item["comments"].append(
+                {
+                    "id": comment["id"],
+                    "source_id": comment["source_id"],
+                    "parent_source_id": comment["parent_source_id"],
+                    "quote": comment_citations[0]["quote"] if comment_citations else comment["text"],
+                    "published_at": comment.get("published_at"),
+                    "collection_status": run["status"],
+                    "evidence_ids": comment["evidence_ids"],
+                    "citations": comment_citations,
+                    "analysis": safe_analyses,
+                }
+            )
+        videos.append(item)
+    evidence_count = int(
+        conn.execute("SELECT COUNT(*) FROM evidence WHERE run_id = ?", (run_id,)).fetchone()[0]
+    )
+    return {
+        "run_id": run_id,
+        "run": _compact_run(run),
+        "collection": {
+            "run_id": run_id,
+            "query": run["query"],
+            "profile": run["profile"],
+            "source": run["source"],
+            "status": run["status"],
+            "provenance": _safe_provenance(run),
+            "pages_fetched": run["pages_fetched"],
+            "evidence_count": evidence_count,
+            "video_count": len(videos),
+            "comment_count": sum(len(video["comments"]) for video in videos),
+            "error_present": bool(run.get("error")),
+            "coverage_note": COVERAGE_NOTE,
+        },
+        "videos": videos,
+    }
+
+
+def _safe_comment_match(conn: sqlite3.Connection, comment: dict[str, Any]) -> dict[str, Any]:
+    citations = _citations(conn, "comment", int(comment["id"]))[:5]
+    return {
+        "comment_id": comment["id"],
+        "comment_source_id": comment["source_id"],
+        "video_id": comment["video_id"],
+        "video_source": comment["video_source"],
+        "video_source_id": comment["video_source_id"],
+        "video_url": comment["video_url"],
+        "parent_source_id": comment["parent_source_id"],
+        "quote": comment["text"],
+        "evidence_ids": [citation["evidence_id"] for citation in citations],
+        "citations": citations,
+    }
+
+
+def _safe_finding(conn: sqlite3.Connection, finding: dict[str, Any]) -> dict[str, Any]:
+    citations = [_citation(conn, row) for row in finding.get("evidence", [])[:MAX_EVIDENCE_PER_OBJECT]]
+    return {
+        key: finding.get(key)
+        for key in ("id", "run_id", "topic", "statement", "claim_type", "confidence", "created_at")
+    } | {"citations": citations, "verification_status": "derived_claim_requires_citation_review"}
 
 
 _START_SEARCH_SOURCE = {
@@ -86,8 +304,7 @@ def _tool_definitions(source: str = UNKNOWN) -> list[dict[str, Any]]:
         {
             "name": "get_job_status",
             "description": (
-                "Get the persisted status, observed page/evidence counts and coverage note "
-                "for a job."
+                "Get the persisted status, observed page/evidence counts and coverage note for a job."
             ),
             "inputSchema": {
                 "type": "object",
@@ -405,7 +622,11 @@ class MCPServer:
             report = job_report(self.conn, job_id)
             if report is None:
                 raise ValueError(f"job {job_id} not found")
-            return {**report, "job": self.runner.status(job_id)}
+            return {
+                **report,
+                "run": _compact_run(report["run"]),
+                "job": self.runner.status(job_id),
+            }
 
         if name == "cancel_job":
             self._only_fields(args, {"job_id"})
@@ -417,7 +638,7 @@ class MCPServer:
             job_id = self._positive_int(args, "job_id")
             if self.repo.get_run(job_id) is None:
                 raise ValueError(f"job {job_id} not found")
-            return _run_results(self.conn, job_id)
+            return _agent_job_results(self.conn, job_id)
 
         if name == "create_scheduled_search":
             self._only_fields(args, {"query", "profile", "interval_seconds", "enabled"})
@@ -518,9 +739,16 @@ class MCPServer:
                 raise ValueError("limit must be an integer from 1 to 100")
             return {
                 "counts": self.repo.counts(),
-                "matching_comments": self.repo.search_comments(query.strip(), limit) if query else [],
-                "findings": self.repo.list_findings(topic=topic, limit=limit),
+                "matching_comments": [
+                    _safe_comment_match(self.conn, comment)
+                    for comment in (self.repo.search_comments(query.strip(), limit) if query else [])
+                ],
+                "findings": [
+                    _safe_finding(self.conn, item)
+                    for item in self.repo.list_findings(topic=topic, limit=limit)
+                ],
                 "coverage_note": COVERAGE_NOTE,
+                "citation_note": "Citations include exact quotes and collection provenance/status.",
             }
 
         if name == "get_evidence":
@@ -529,10 +757,30 @@ class MCPServer:
             if object_type not in ("video", "comment"):
                 raise ValueError("object_type must be video or comment")
             object_id = self._positive_int(args, "object_id")
+            evidence_rows = self.repo.evidence_for(object_type, object_id)
+            evidence_rows.sort(key=lambda row: int(row.get("id") or 0), reverse=True)
+            object_info: dict[str, Any] | None = None
+            if object_type == "video":
+                row = self.conn.execute(
+                    "SELECT id, source, source_id, url FROM video WHERE id = ?", (object_id,)
+                ).fetchone()
+                if row is not None:
+                    object_info = dict(row)
+            else:
+                row = self.conn.execute(
+                    "SELECT c.id, c.source_id, c.parent_source_id, v.id AS video_id, "
+                    "v.source AS video_source, v.source_id AS video_source_id, v.url AS video_url "
+                    "FROM comment c JOIN video v ON v.id = c.video_id WHERE c.id = ?",
+                    (object_id,),
+                ).fetchone()
+                if row is not None:
+                    object_info = dict(row)
             return {
                 "object_type": object_type,
                 "object_id": object_id,
-                "evidence": self.repo.evidence_for(object_type, object_id),
+                "object": object_info,
+                "evidence": [_citation(self.conn, row) for row in evidence_rows[:MAX_EVIDENCE_PER_OBJECT]],
+                "evidence_truncated": len(evidence_rows) > MAX_EVIDENCE_PER_OBJECT,
             }
 
         raise ValueError(f"unknown tool: {name}")

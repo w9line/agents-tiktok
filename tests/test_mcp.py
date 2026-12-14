@@ -291,6 +291,56 @@ def test_mcp_cli_live_flags_and_browser_configuration(tmp_path: Path, monkeypatc
     assert captured["adapter"].kind == LIVE
 
 
+def test_mcp_research_results_are_cited_and_privacy_minimized(tmp_path: Path, fixture_path: Path):
+    from agents_tiktok.provenance import fixture_adapter
+
+    db_path = tmp_path / "mcp-citations.sqlite3"
+    conn = connect(db_path)
+    init_db(conn)
+    adapter = fixture_adapter(str(fixture_path))
+    runner = JobRunner(str(db_path), adapter.factory, adapter=adapter, max_concurrency=1, job_timeout=3)
+    server = MCPServer(conn, adapter, runner)
+    try:
+        accepted = server.handle(_call(1, "start_search", {"query": "delivery evidence"}))
+        job_id = accepted["result"]["structuredContent"]["job_id"]
+        assert runner.wait_idle(timeout=3)
+
+        response = server.handle(_call(2, "get_job_results", {"job_id": job_id}))
+        result = response["result"]["structuredContent"]
+        assert result["collection"]["status"] == "succeeded"
+        assert result["collection"]["provenance"]["kind"] == FIXTURE
+        video = result["videos"][0]
+        comment = video["comments"][0]
+        assert video["id"] and video["source_id"] and video["url"]
+        assert comment["id"] and comment["source_id"] and comment["quote"]
+        citation = comment["citations"][0]
+        assert citation["evidence_id"] == comment["evidence_ids"][0]
+        assert citation["quote"] == comment["quote"]
+        assert citation["source_url"].startswith("https://www.tiktok.com/")
+        assert citation["collection_status"] == "succeeded"
+        assert citation["provenance"]["kind"] == FIXTURE
+        assert citation["verification_status"] == "observed_comment_text_not_claim_verified"
+        encoded = json.dumps(result, ensure_ascii=False)
+        assert '"author"' not in encoded and '"raw_json"' not in encoded
+        assert '"raw_input"' not in encoded and '"raw_response"' not in encoded
+
+        corpus = server.handle(_call(3, "get_corpus", {"query": "Works fine in Kazan"}))
+        match = corpus["result"]["structuredContent"]["matching_comments"][0]
+        assert match["quote"] == "Works fine in Kazan"
+        assert match["citations"][0]["source_url"].startswith("https://www.tiktok.com/")
+        assert "author" not in match and "raw_json" not in match
+
+        evidence = server.handle(
+            _call(4, "get_evidence", {"object_type": "comment", "object_id": comment["id"]})
+        )["result"]["structuredContent"]
+        assert evidence["object"]["video_id"] == video["id"]
+        assert evidence["evidence"][0]["evidence_id"] == comment["evidence_ids"][0]
+        assert evidence["evidence"][0]["collection_status"] == "succeeded"
+    finally:
+        server.close()
+        conn.close()
+
+
 def test_undeclared_mcp_adapter_is_not_silently_marked_fixture(tmp_path: Path):
     """Legacy injected factories keep working but unknown provenance stays explicit."""
 
