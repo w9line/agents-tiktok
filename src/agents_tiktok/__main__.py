@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .api import serve
@@ -21,6 +22,7 @@ from .public_ui import BoundedThreadingHTTPServer, open_readonly
 from .public_ui import make_handler as make_public_handler
 from .repository import Repository
 from .sources import FixtureTransport, TikTokAdapter, TikTokCommentClient, TikTokCommentsAdapter
+from .stt import STTError, transcribe_file
 
 
 def _default_db() -> str:
@@ -176,6 +178,34 @@ def cmd_status(args: argparse.Namespace) -> int:
     if report is None:
         print(f"job {args.run_id} not found", file=sys.stderr)
         return 1
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_transcribe_local(args: argparse.Namespace) -> int:
+    """Transcribe one bounded local media file using an explicit local model."""
+    try:
+        result = transcribe_file(args.media, model_path=args.model_path)
+    except STTError as exc:
+        print(
+            json.dumps({"error": str(exc), "error_type": type(exc).__name__}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 1
+
+    report = {
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "source": str(Path(args.media).expanduser().resolve()),
+        "method": result.method,
+        "model": result.model,
+        "duration_seconds": result.duration_seconds,
+        "sample_rate_hz": result.sample_rate_hz,
+        "text": result.text,
+        "segments": [
+            {"start_seconds": segment.start, "end_seconds": segment.end, "text": segment.text}
+            for segment in result.segments
+        ],
+    }
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 
@@ -360,6 +390,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.set_defaults(func=cmd_collect_hashtag)
 
+    s = sub.add_parser(
+        "transcribe-local",
+        help="transcribe a bounded local media file using an existing local faster-whisper model",
+        description=(
+            "Transcribe one local audio/video file only. Requires an existing local faster-whisper model "
+            "directory; model names are not resolved and weights or TikTok media are never downloaded. "
+            "Input size and duration are bounded by the local STT defaults."
+        ),
+    )
+    s.add_argument("media", help="path to a local audio/video file (no URL fetching)")
+    s.add_argument(
+        "--model-path",
+        required=True,
+        help="path to an existing local faster-whisper model directory (no model download)",
+    )
+    s.set_defaults(func=cmd_transcribe_local)
+
     s = sub.add_parser("discover", help="discover TikTok videos through public search indexes")
     s.add_argument("query")
     s.add_argument(
@@ -399,7 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.db != ":memory:" and args.command not in {"discover", "public-ui"}:
+    if args.db != ":memory:" and args.command not in {"discover", "public-ui", "transcribe-local"}:
         Path(args.db).parent.mkdir(parents=True, exist_ok=True)
     return int(args.func(args))
 
