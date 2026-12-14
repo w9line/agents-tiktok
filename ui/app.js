@@ -4,7 +4,8 @@
   const API = "/api";
   const $ = (selector) => document.querySelector(selector);
   const state = {
-    runs: [], findings: [], selectedRun: null, requestSeq: 0,
+    runs: [], findings: [], schedules: [], selectedRun: null, selectedSchedule: null,
+    scheduleHistorySeq: 0, scheduleReportSeq: 0, requestSeq: 0,
     graphNodes: [], graphEdges: [], nodeById: new Map(), edgeById: new Map(),
     selectedNode: null, zoom: 1, panX: 0, panY: 0, drag: null, dragged: false,
     monitoringJobs: new Set(),
@@ -399,6 +400,323 @@
       }
       item.append(main, citations);
       list.append(item);
+    }
+  }
+
+  async function loadSchedules() {
+    const box = $("#schedules-state");
+    box.hidden = false;
+    box.textContent = "Loading GET /api/schedules…";
+    $("#schedules-table-wrap").hidden = true;
+    try {
+      const response = await api("/schedules?limit=50");
+      state.schedules = Array.isArray(response.schedules) ? response.schedules : [];
+      $("#schedules-count").textContent = `${state.schedules.length} ${state.schedules.length === 1 ? "schedule" : "schedules"}`;
+      renderSchedules();
+      if (!state.schedules.length) {
+        state.selectedSchedule = null;
+        clearScheduleHistory("No saved schedules yet", "Create one above to begin recording periodic runs.");
+      } else {
+        box.hidden = true;
+        $("#schedules-table-wrap").hidden = false;
+        const selected = state.schedules.find((schedule) => Number(schedule.id) === Number(state.selectedSchedule));
+        void selectSchedule(selected ? selected.id : state.schedules[0].id);
+      }
+    } catch (error) {
+      $("#schedules-count").textContent = "unavailable";
+      setBlock("#schedules-state", "Could not load schedules", endpointNote(error, "/api/schedules?limit=50"), "error");
+    }
+  }
+
+  function scheduleButton(label, action, ariaLabel, disabled = false) {
+    const button = element("button", label, "btn btn-ghost");
+    button.type = "button";
+    button.setAttribute("aria-label", ariaLabel);
+    button.disabled = disabled;
+    button.addEventListener("click", action);
+    return button;
+  }
+
+  function renderSchedules() {
+    const tbody = $("#schedules-body");
+    tbody.replaceChildren();
+    for (const schedule of state.schedules) {
+      const row = element("tr");
+      row.dataset.schedule = String(schedule.id);
+      row.setAttribute("aria-selected", Number(schedule.id) === Number(state.selectedSchedule) ? "true" : "false");
+      const idCell = element("td");
+      const idButton = scheduleButton(`#${schedule.id}`, () => selectSchedule(schedule.id), `Show history for schedule ${schedule.id}`);
+      idButton.classList.remove("btn", "btn-ghost");
+      idButton.classList.add("run-link");
+      idCell.append(idButton);
+      const queryCell = element("td");
+      queryCell.append(element("div", schedule.query || "(no query)"));
+      if (schedule.configured_adapter_match === false) {
+        queryCell.append(element("span", "Configured source differs; enable/run is blocked.", "hint"));
+      }
+      const stateCell = element("td");
+      stateCell.append(chip(schedule.enabled ? "enabled" : "paused", schedule.enabled ? "succeeded" : "unknown"));
+      const detailCell = element("td", `${schedule.profile || "—"} · ${schedule.interval_seconds ?? "—"}s`);
+      detailCell.dataset.optional = "true";
+      const nextCell = element("td", dateLabel(schedule.next_run_at));
+      nextCell.dataset.optional = "true";
+      const sourceCell = element("td");
+      sourceCell.append(chip(schedule.source || "unknown", schedule.source || "unknown"));
+      const actionsCell = element("td");
+      const actions = element("div", undefined, "schedule-actions");
+      actions.append(scheduleButton("History", () => selectSchedule(schedule.id), `Show run history for schedule ${schedule.id}`));
+      const toggle = scheduleButton(
+        schedule.enabled ? "Pause" : "Enable",
+        () => toggleSchedule(schedule),
+        `${schedule.enabled ? "Pause" : "Enable"} schedule ${schedule.id}`,
+        schedule.configured_adapter_match === false && !schedule.enabled,
+      );
+      actions.append(toggle);
+      actions.append(scheduleButton(
+        "Run now",
+        () => runSchedule(schedule),
+        `Run schedule ${schedule.id} now`,
+        schedule.configured_adapter_match === false,
+      ));
+      actionsCell.append(actions);
+      for (const cell of [idCell, queryCell, stateCell, detailCell, nextCell, sourceCell, actionsCell]) row.append(cell);
+      tbody.append(row);
+    }
+  }
+
+  function clearScheduleHistory(title, detail) {
+    state.scheduleHistorySeq++;
+    state.scheduleReportSeq++;
+    $("#schedule-history-count").textContent = "no schedule selected";
+    $("#schedule-history-table-wrap").hidden = true;
+    $("#schedule-report-wrap").hidden = true;
+    setBlock("#schedule-history-state", title, detail);
+  }
+
+  async function selectSchedule(scheduleId) {
+    const id = Number(scheduleId);
+    if (!Number.isSafeInteger(id) || id < 1) return;
+    state.selectedSchedule = id;
+    const seq = ++state.scheduleHistorySeq;
+    state.scheduleReportSeq++;
+    renderSchedules();
+    $("#schedule-history-heading").textContent = `Run journal · schedule #${id}`;
+    $("#schedule-history-count").textContent = "loading";
+    $("#schedule-history-table-wrap").hidden = true;
+    $("#schedule-report-wrap").hidden = true;
+    setBlock("#schedule-history-state", `Loading schedule #${id}`, `GET /api/schedules/${id}/history…`);
+    try {
+      const history = await api(`/schedules/${id}/history?limit=100`);
+      if (seq !== state.scheduleHistorySeq) return;
+      renderScheduleHistory(history);
+    } catch (error) {
+      if (seq !== state.scheduleHistorySeq) return;
+      $("#schedule-history-count").textContent = "unavailable";
+      setBlock("#schedule-history-state", "Could not load run journal", endpointNote(error, `/api/schedules/${id}/history`), "error");
+    }
+  }
+
+  function renderScheduleHistory(history) {
+    const runs = Array.isArray(history.runs) ? history.runs : [];
+    const summary = history.summary || { total: runs.length };
+    const statusSummary = Object.entries(summary)
+      .filter(([key]) => key !== "total")
+      .map(([key, count]) => `${key} ${count}`)
+      .join(" · ");
+    $("#schedule-history-count").textContent = `${summary.total ?? runs.length} runs${statusSummary ? ` · ${statusSummary}` : ""}`;
+    $("#schedule-history-note").textContent = history.coverage_note || "No coverage note was returned.";
+    const tbody = $("#schedule-history-body");
+    tbody.replaceChildren();
+    if (!runs.length) {
+      $("#schedule-history-table-wrap").hidden = true;
+      setBlock("#schedule-history-state", "No runs recorded", "This schedule has no recorded runs yet. Use Run now or wait until its next due time.");
+      return;
+    }
+    $("#schedule-history-state").hidden = true;
+    $("#schedule-history-table-wrap").hidden = false;
+    for (const run of runs) {
+      const row = element("tr");
+      const idCell = element("td", `#${run.run_id}`);
+      idCell.style.fontFamily = "var(--mono)";
+      const triggerCell = element("td", run.trigger || "unknown");
+      const statusCell = element("td");
+      statusCell.append(chip(run.status || "unknown", run.status || "unknown"));
+      if (run.error) statusCell.append(element("span", String(run.error), "hint"));
+      const startedCell = element("td", dateLabel(run.started_at || run.scheduled_for));
+      startedCell.dataset.optional = "true";
+      const pagesCell = element("td", run.pages_fetched ?? 0, "num");
+      pagesCell.dataset.optional = "true";
+      const evidenceCell = element("td", run.evidence_count ?? 0, "num");
+      const reportCell = element("td");
+      reportCell.append(scheduleButton("Open report", () => loadScheduleReport(run), `Open report for run ${run.run_id}`));
+      for (const cell of [idCell, triggerCell, statusCell, startedCell, pagesCell, evidenceCell, reportCell]) row.append(cell);
+      tbody.append(row);
+    }
+  }
+
+  async function toggleSchedule(schedule) {
+    const enabled = !Boolean(schedule.enabled);
+    try {
+      await api(`/schedules/${Number(schedule.id)}/enabled`, {
+        method: "POST", body: JSON.stringify({ enabled }),
+      });
+      const msg = $("#schedule-form-message");
+      msg.dataset.kind = "ok";
+      msg.textContent = `Schedule #${schedule.id} ${enabled ? "enabled" : "paused"}.`;
+      await loadSchedules();
+    } catch (error) {
+      const msg = $("#schedule-form-message");
+      msg.dataset.kind = "error";
+      msg.textContent = endpointNote(error, `/api/schedules/${schedule.id}/enabled`);
+    }
+  }
+
+  async function runSchedule(schedule) {
+    const msg = $("#schedule-form-message");
+    try {
+      const response = await api(`/schedules/${Number(schedule.id)}/run`, { method: "POST" });
+      const jobId = Number(response.job_id);
+      msg.dataset.kind = "ok";
+      msg.textContent = `Scheduled search queued: run #${jobId} · source ${response.source || "unknown"}.`;
+      await loadSchedules();
+      if (jobId) void monitorScheduleJob(schedule.id, jobId);
+    } catch (error) {
+      msg.dataset.kind = "error";
+      msg.textContent = endpointNote(error, `/api/schedules/${schedule.id}/run`);
+    }
+  }
+
+  const monitoringScheduleJobs = new Set();
+
+  async function monitorScheduleJob(scheduleId, jobId) {
+    const key = `${Number(scheduleId)}:${Number(jobId)}`;
+    if (monitoringScheduleJobs.has(key)) return;
+    monitoringScheduleJobs.add(key);
+    try {
+      while (true) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        const report = await api(`/jobs/${Number(jobId)}`);
+        if (report.job && report.job.terminal) {
+          const msg = $("#schedule-form-message");
+          msg.dataset.kind = report.job.status === "succeeded" ? "ok" : "error";
+          msg.textContent = `Run #${jobId} finished: ${report.job.status}.`;
+          await loadSchedules();
+          return;
+        }
+      }
+    } catch (error) {
+      const msg = $("#schedule-form-message");
+      msg.dataset.kind = "error";
+      msg.textContent = endpointNote(error, `/api/jobs/${jobId}`);
+    } finally {
+      monitoringScheduleJobs.delete(key);
+    }
+  }
+
+  async function loadScheduleReport(historyRun) {
+    const scheduleId = Number(state.selectedSchedule);
+    const reportSeq = ++state.scheduleReportSeq;
+    const runId = Number(historyRun.run_id);
+    const wrap = $("#schedule-report-wrap");
+    const content = $("#schedule-report-content");
+    wrap.hidden = false;
+    content.hidden = true;
+    $("#schedule-report-label").textContent = `run #${runId}`;
+    setBlock("#schedule-report-state", `Loading report for run #${runId}`, `GET /api/jobs/${runId} and GET /api/jobs/${runId}/results…`);
+    const [reportResult, resultsResult] = await Promise.allSettled([
+      api(`/jobs/${runId}`), api(`/jobs/${runId}/results`),
+    ]);
+    if (reportSeq !== state.scheduleReportSeq || scheduleId !== state.selectedSchedule) return;
+    if (reportResult.status === "rejected") {
+      setBlock("#schedule-report-state", "Could not load run report", endpointNote(reportResult.reason, `/api/jobs/${runId}`), "error");
+      return;
+    }
+    const payload = reportResult.value;
+    const run = payload.run || {};
+    const meta = run.meta && typeof run.meta === "object" ? run.meta : {};
+    const info = element("dl", undefined, "schedule-report-meta");
+    const add = (label, value) => {
+      if (value === null || value === undefined || value === "") return;
+      info.append(element("dt", label), element("dd", String(value)));
+    };
+    add("query", run.query);
+    add("status", run.status);
+    add("trigger", historyRun.trigger);
+    add("source", run.source || historyRun.source || "unknown");
+    add("profile", run.profile);
+    add("started", dateLabel(run.started_at || historyRun.scheduled_for));
+    add("finished", dateLabel(run.finished_at));
+    add("pages fetched", run.pages_fetched ?? historyRun.pages_fetched ?? 0);
+    add("evidence rows", payload.evidence_for_run ?? historyRun.evidence_count ?? 0);
+    add("adapter note", meta.adapter_note);
+    if (meta.provenance && typeof meta.provenance === "object") {
+      add("source provenance", Object.entries(meta.provenance).map(([key, value]) => `${key}: ${value}`).join(" · "));
+    }
+    add("coverage", payload.coverage_note || historyRun.coverage_note);
+    if (run.error) add("error", run.error);
+    content.replaceChildren(info);
+    if (resultsResult.status === "fulfilled") {
+      const videos = Array.isArray(resultsResult.value.videos) ? resultsResult.value.videos : [];
+      const resultsHeading = element("strong", `Stored video records · ${videos.length}`);
+      content.append(resultsHeading);
+      if (videos.length) {
+        const list = element("ul", undefined, "schedule-report-videos");
+        for (const video of videos) {
+          const item = element("li");
+          item.append(element("span", `video #${video.id} · ${video.author || "author not recorded"} · ${(video.comments || []).length} comments`));
+          if (video.description) item.append(document.createTextNode(` — ${video.description}`));
+          if (video.url) item.append(document.createTextNode(" · "), safeLink(video.url, "source"));
+          list.append(item);
+        }
+        content.append(list);
+      }
+    } else {
+      content.append(element("p", endpointNote(resultsResult.reason, `/api/jobs/${runId}/results`), "hint"));
+    }
+    const details = element("details");
+    details.append(element("summary", "Recorded run metadata"));
+    const pre = element("pre");
+    pre.textContent = JSON.stringify(meta, null, 2);
+    details.append(pre);
+    content.append(details);
+    $("#schedule-report-state").hidden = true;
+    content.hidden = false;
+  }
+
+  async function submitSchedule(event) {
+    event.preventDefault();
+    const query = $("#schedule-query").value.trim();
+    const profile = $("#schedule-profile").value;
+    const intervalSeconds = Number($("#schedule-interval").value);
+    const enabled = $("#schedule-enabled").checked;
+    const msg = $("#schedule-form-message");
+    const button = $("#create-schedule");
+    if (!query) {
+      msg.dataset.kind = "error";
+      msg.textContent = "Enter a search query.";
+      $("#schedule-query").focus();
+      return;
+    }
+    button.disabled = true;
+    msg.dataset.kind = "";
+    msg.textContent = "POST /api/schedules · save with configured source provenance…";
+    try {
+      const result = await api("/schedules", {
+        method: "POST",
+        body: JSON.stringify({ query, profile, interval_seconds: intervalSeconds, enabled }),
+      });
+      const schedule = result.schedule || {};
+      state.selectedSchedule = Number(schedule.id);
+      msg.dataset.kind = "ok";
+      msg.textContent = `Saved schedule #${schedule.id} · source ${schedule.source || "unknown"}${schedule.enabled ? " · enabled" : " · paused"}.`;
+      $("#schedule-query").value = "";
+      await loadSchedules();
+      if (schedule.id) await selectSchedule(schedule.id);
+    } catch (error) {
+      msg.dataset.kind = "error";
+      msg.textContent = endpointNote(error, "/api/schedules");
+    } finally {
+      button.disabled = false;
     }
   }
 
@@ -803,7 +1121,7 @@
   }
 
   async function refreshAll() {
-    await Promise.all([loadHealth(), loadRuns(), loadFindings()]);
+    await Promise.all([loadHealth(), loadRuns(), loadFindings(), loadSchedules()]);
     if (state.selectedRun !== null) {
       await selectRun(state.selectedRun);
       const selected = state.runs.find((run) => Number(run.id) === Number(state.selectedRun));
@@ -815,7 +1133,9 @@
 
   function init() {
     $("#refresh").addEventListener("click", refreshAll);
+    $("#refresh-schedules").addEventListener("click", loadSchedules);
     $("#launch-form").addEventListener("submit", submitJob);
+    $("#schedule-form").addEventListener("submit", submitSchedule);
     $("#hide-isolated").addEventListener("change", () => {
       if (state.selectedRun !== null) renderGraph(state.selectedRun, state.currentVideos || [], state.currentEvidence || new Map());
     });

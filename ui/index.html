@@ -55,6 +55,79 @@
         </div>
       </section>
 
+      <section class="band" id="schedules" aria-labelledby="schedules-heading">
+        <div class="wrap">
+          <div class="band-head">
+            <h2 id="schedules-heading">Saved schedules</h2>
+            <div class="schedule-tools">
+              <span class="count" id="schedules-count">loading</span>
+              <button type="button" class="btn btn-ghost" id="refresh-schedules">Refresh schedules</button>
+            </div>
+          </div>
+          <div class="schedule-grid">
+            <form id="schedule-form" class="launch">
+              <h3>Create a saved schedule</h3>
+              <p class="lead">Runs use the API's configured source. The UI cannot relabel fixture data as live.</p>
+              <div class="field">
+                <label for="schedule-query">Search query</label>
+                <input id="schedule-query" name="query" required maxlength="500" autocomplete="off" placeholder="e.g. delivery app">
+              </div>
+              <div class="field">
+                <label for="schedule-profile">Bounded profile</label>
+                <select id="schedule-profile" name="profile">
+                  <option value="quick">quick · 1 page</option>
+                  <option value="wide">wide · up to 5 pages</option>
+                  <option value="very_deep">very_deep · up to 20 pages</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="schedule-interval">Interval (seconds)</label>
+                <input id="schedule-interval" name="interval_seconds" type="number" required min="60" max="2592000" step="1" value="3600" inputmode="numeric">
+                <span class="hint">Allowed: 60 seconds to 30 days.</span>
+              </div>
+              <label class="schedule-enabled"><input id="schedule-enabled" type="checkbox" checked> Enable after creation</label>
+              <button class="btn" id="create-schedule" type="submit"><span>Save schedule</span><span aria-hidden="true">↗</span></button>
+              <div class="form-msg" id="schedule-form-message" role="status" aria-live="polite"></div>
+            </form>
+            <div>
+              <div id="schedules-state" class="empty-block" role="status">Loading <code>GET /api/schedules</code>…</div>
+              <div id="schedules-table-wrap" hidden>
+                <table class="register">
+                  <caption>Saved searches and source provenance returned by the API.</caption>
+                  <thead>
+                    <tr><th scope="col">ID</th><th scope="col">Query</th><th scope="col">State</th><th scope="col" data-optional>Profile / interval</th><th scope="col" data-optional>Next run</th><th scope="col">Source</th><th scope="col">Actions</th></tr>
+                  </thead>
+                  <tbody id="schedules-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="schedule-history">
+            <div class="band-head">
+              <h3 id="schedule-history-heading">Run journal</h3>
+              <span class="count" id="schedule-history-count">select a schedule</span>
+            </div>
+            <div id="schedule-history-state" class="empty-block">Select a saved schedule to load its recorded run history.</div>
+            <div id="schedule-history-table-wrap" hidden>
+              <p id="schedule-history-note" class="task-note"></p>
+              <table class="register">
+                <caption>Run status and counts are returned by the saved-schedule history API.</caption>
+                <thead>
+                  <tr><th scope="col">Run</th><th scope="col">Trigger</th><th scope="col">Status</th><th scope="col" data-optional>Started</th><th scope="col" data-optional>Pages</th><th scope="col">Evidence</th><th scope="col">Report</th></tr>
+                </thead>
+                <tbody id="schedule-history-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="schedule-report" id="schedule-report-wrap" hidden>
+            <div class="band-head"><h3>Run report</h3><span class="count" id="schedule-report-label"></span></div>
+            <div id="schedule-report-state" class="empty-block" role="status"></div>
+            <div id="schedule-report-content" class="schedule-report-content" hidden></div>
+          </div>
+        </div>
+      </section>
+
       <section class="band" id="task" aria-labelledby="task-heading">
         <div class="wrap">
           <div class="band-head">

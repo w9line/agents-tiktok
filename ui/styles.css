@@ -514,6 +514,139 @@ button {
   color: var(--ok);
 }
 
+/* ----------------------------------------------------------- saved schedules */
+
+.schedule-tools,
+.schedule-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.schedule-tools .btn,
+.schedule-actions .btn {
+  min-height: 31px;
+  padding: 4px 9px;
+  font-size: 11px;
+}
+
+.schedule-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 0.72fr) minmax(0, 1.8fr);
+  gap: clamp(20px, 3vw, 42px);
+  align-items: start;
+}
+
+.schedule-enabled {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.schedule-enabled input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.schedule-state {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.chip[data-kind="live"] {
+  color: var(--ok);
+  border-color: currentColor;
+}
+
+.chip[data-kind="fixture"] {
+  color: var(--warn);
+  border-color: currentColor;
+}
+
+.chip[data-kind="unknown"] {
+  color: var(--muted);
+  border-style: dashed;
+}
+
+.schedule-history {
+  border-top: 1px solid var(--line-strong);
+  margin-top: 32px;
+  padding-top: 24px;
+}
+
+.schedule-history .band-head,
+.schedule-report .band-head {
+  margin-bottom: 12px;
+}
+
+.schedule-history h3,
+.schedule-report h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.schedule-report {
+  border-top: 1px solid var(--line);
+  margin-top: 24px;
+  padding-top: 20px;
+}
+
+.schedule-report-content {
+  display: grid;
+  gap: 14px;
+}
+
+.schedule-report-meta {
+  margin: 0;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.schedule-report-meta dt {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.schedule-report-meta dd {
+  margin: 0;
+}
+
+.schedule-report-content details {
+  font-size: 12px;
+}
+
+.schedule-report-content pre {
+  max-height: 240px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  background: #fff;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.schedule-report-videos {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 13px;
+}
+
+.schedule-report-videos li {
+  margin: 5px 0;
+}
+
 /* ----------------------------------------------------------------- graph */
 
 .graph-band {
@@ -981,7 +1114,8 @@ footer .wrap {
 
 @media (max-width: 900px) {
   .task-grid,
-  .finding {
+  .finding,
+  .schedule-grid {
     grid-template-columns: 1fr;
   }
 
