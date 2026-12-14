@@ -201,6 +201,18 @@ fixture HTTP mode uses local data; when `serve --live` is selected, the
 background job uses the configured live browser/index fallback; its result is
 still bounded and may be partial/unavailable, never a completeness claim.
 
+## Optional local speech-to-text
+
+`transcribe-local` processes only a caller-supplied local audio/video file. It requires `--model-path` to point to an existing local faster-whisper model directory; model names are not resolved, model weights are never downloaded, and TikTok URLs are not fetched. Install the optional backend and provide the path to a model already present on disk:
+
+```bash
+uv pip install -e '.[stt]' --python .venv/bin/python
+.venv/bin/python -m agents_tiktok transcribe-local ./media/video.mp4 \
+    --model-path /path/to/existing/faster-whisper-model
+```
+
+The local input is capped at 256 MiB and 15 minutes by default. `ffprobe` and `ffmpeg` must be available locally to inspect and extract audio. The command emits one JSON result with a UTC generation timestamp and timestamped segments; missing model/backend and extraction errors go to stderr as JSON. A successful fake-backend test validates the extraction and output contract only; actual speech inference is not covered by the offline suite.
+
 ## Tests
 
 ```bash
