@@ -25,11 +25,11 @@ BING_RESULT = b"""
 """
 
 BRAVE_RESULT_HTML = (
-    '<script>title:"AI router review",'
-    'url:"https://www.tiktok.com/@creator/video/1234567890123456789",'
-    'full_title:void 0,description:"A router for agents",'
-    'original:"https://www.tiktok.com/@creator/video/1234567890123456789?lang=en"</script>'
-).encode()
+    b'<script>title:"AI router review",'
+    b'url:"https://www.tiktok.com/@creator/video/1234567890123456789",'
+    b'full_title:void 0,description:"A router for agents",'
+    b'original:"https://www.tiktok.com/@creator/video/1234567890123456789?lang=en"</script>'
+)
 
 
 def test_brave_backend_parses_only_canonical_public_tiktok_video_results():

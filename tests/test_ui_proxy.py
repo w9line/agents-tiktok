@@ -85,12 +85,14 @@ def test_proxy_exercises_real_api_routes_with_fixture_records(tmp_path):
 
         schedule_request = Request(
             f"{base}/api/schedules",
-            data=json.dumps({
-                "query": "saved by UI proxy",
-                "profile": "quick",
-                "interval_seconds": 3600,
-                "enabled": False,
-            }).encode(),
+            data=json.dumps(
+                {
+                    "query": "saved by UI proxy",
+                    "profile": "quick",
+                    "interval_seconds": 3600,
+                    "enabled": False,
+                }
+            ).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -174,7 +176,7 @@ def test_ui_static_files_are_served():
             assert 'id="schedule-form"' in html
             assert "function loadSchedules" in js
             assert "function renderScheduleHistory" in js
-            assert 'POST /api/schedules' in js
+            assert "POST /api/schedules" in js
     finally:
         proxy.shutdown()
         proxy.server_close()
