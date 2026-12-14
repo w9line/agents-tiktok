@@ -423,7 +423,11 @@ def run_job(
     try:
         if check_cancelled():
             raise JobCancelled("cancelled by request")
-        iterator_factory: Any = getattr(adapter, "iter_batches", None)
+        # Page-at-a-time collection is reserved for the large profile. Adapters
+        # such as QueryExpansionAdapter may expose an inner iterator via
+        # __getattr__; using it for quick/wide would bypass their normal search
+        # pipeline (expansion, fallback, and provenance).
+        iterator_factory: Any = getattr(adapter, "iter_batches", None) if profile == "very_deep" else None
         if callable(iterator_factory):
             batches = iterator_factory(
                 query,
