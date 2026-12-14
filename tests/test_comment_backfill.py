@@ -7,6 +7,7 @@ import urllib.error
 
 import pytest
 
+import agents_tiktok.comment_backfill as comment_backfill
 from agents_tiktok.comment_backfill import (
     ActiveBackfillExists,
     BackfillLimits,
@@ -70,6 +71,43 @@ def _limits(**kwargs) -> BackfillLimits:
         retry_base_seconds=kwargs.pop("retry_base_seconds", 0),
         **kwargs,
     )
+
+
+def test_backfill_skips_parsing_comment_ids_seen_on_prior_page(conn, tmp_path, monkeypatch):
+    _seed_video(conn, VIDEO_ID)
+    pages = {
+        (VIDEO_ID, 0): {
+            "comments": [_comment("c1"), _comment("c2", parent="c1")],
+            "cursor": 20,
+            "has_more": 1,
+        },
+        (VIDEO_ID, 20): {
+            "comments": [_comment("c2", parent="c3"), _comment("c3")],
+            "cursor": 40,
+            "has_more": 0,
+        },
+    }
+    parsed_ids = []
+    original_parser = comment_backfill._comment_record
+
+    def record(raw, fallback_parent_id=None):
+        parsed_ids.append(raw["cid"])
+        return original_parser(raw, fallback_parent_id=fallback_parent_id)
+
+    monkeypatch.setattr(comment_backfill, "_comment_record", record)
+    report = TikTokCommentBackfill(
+        conn,
+        FakePages(pages),
+        limits=_limits(),
+        checkpoint_path=tmp_path / "skip-duplicate-parse.json",
+        sleep=lambda _seconds: None,
+    ).run()
+
+    assert report.status == "succeeded"
+    assert report.comments_accepted == 3
+    assert parsed_ids == ["c1", "c2", "c3"]
+    stored_parent = conn.execute("SELECT parent_source_id FROM comment WHERE source_id='c2'").fetchone()[0]
+    assert stored_parent == "c1"
 
 
 def test_backfill_paginates_deduplicates_and_preserves_parent_raw_and_evidence(conn, tmp_path):
