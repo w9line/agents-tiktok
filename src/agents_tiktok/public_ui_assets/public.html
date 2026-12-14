@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Публичный корпус видео TikTok</title>
+  <link rel="stylesheet" href="/public.css">
+  <script defer src="/public.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <p class="eyebrow">ПУБЛИЧНЫЕ ИСТОЧНИКИ · БЕЗ ВХОДА</p>
+      <h1>Поиск по корпусу видео TikTok</h1>
+      <p class="lede">Поиск читает только уже собранные общедоступные материалы. Новые сборы запускаются оператором или внутренним расписанием — сайт не запускает сбор и не управляет заданиями.</p>
+    </header>
+
+    <section class="panel" aria-labelledby="search-heading">
+      <h2 id="search-heading">Найти в собранных данных</h2>
+      <form id="search-form" method="get">
+        <label for="query">Тема или фраза (2–120 символов)</label>
+        <div class="search-row">
+          <input id="query" name="q" type="search" minlength="2" maxlength="120" autocomplete="off" required placeholder="Например: городские велосипеды">
+          <button id="submit" type="submit">Искать</button>
+        </div>
+        <p class="hint">Только чтение SQLite. До 20 видео в ответе, до 3 совпавших комментариев на видео; не более 60 поисковых запросов в минуту с одного IP.</p>
+      </form>
+      <p id="notice" class="notice" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="panel" aria-labelledby="results-heading">
+      <div class="section-heading">
+        <h2 id="results-heading">Результаты</h2>
+        <span id="result-count" class="muted"></span>
+      </div>
+      <div id="results" class="result-list"><p class="muted">Введите поисковую фразу. Результаты не являются полной выборкой.</p></div>
+    </section>
+
+    <footer>
+      <p>Публичный интерфейс доступен без аккаунта, но не предоставляет POST/DELETE, запуск поиска в источнике, управление расписанием или чтение внутренних метаданных.</p>
+      <p>В карточках скрыты авторы и внутренние идентификаторы; сведения могут быть неполными или устаревшими.</p>
+    </footer>
+  </main>
+</body>
+</html>

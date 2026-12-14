@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from .hashtag import TikTokHashtagAdapter
 from .jobs import job_report, run_job
 from .mcp_server import serve_stdio
 from .provenance import LIVE, CollectionAdapter, fixture_adapter, live_adapter
+from .public_ui import BoundedThreadingHTTPServer, open_readonly
+from .public_ui import make_handler as make_public_handler
 from .repository import Repository
 from .sources import FixtureTransport, TikTokAdapter, TikTokCommentClient, TikTokCommentsAdapter
 
@@ -194,6 +197,33 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_public_ui(args: argparse.Namespace) -> int:
+    """Serve the anonymous read-only UI for the existing collected corpus."""
+    try:
+        conn = open_readonly(args.db)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"error: cannot open corpus read-only: {exc}", file=sys.stderr)
+        return 2
+    try:
+        httpd = BoundedThreadingHTTPServer(
+            (args.host, args.port),
+            make_public_handler(conn),
+        )
+    except OSError as exc:
+        conn.close()
+        print(f"error: cannot bind public UI: {exc}", file=sys.stderr)
+        return 2
+    print(f"read-only public UI listening on http://{args.host}:{args.port}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        conn.close()
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     try:
         adapter = _collection_adapter(args)
@@ -302,6 +332,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(func=cmd_serve)
 
+    s = sub.add_parser(
+        "public-ui",
+        help="serve the anonymous read-only UI for the existing collected corpus",
+    )
+    s.add_argument("--host", default="127.0.0.1", help="bind address (keep loopback behind a reverse proxy)")
+    s.add_argument("--port", type=int, default=8001)
+    s.set_defaults(func=cmd_public_ui)
+
     s = sub.add_parser("mcp", help="run the MCP stdio server over a live or fixture source")
     _source_arguments(s)
     s.set_defaults(func=cmd_mcp)
@@ -310,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.db != ":memory:" and args.command != "discover":
+    if args.db != ":memory:" and args.command not in {"discover", "public-ui"}:
         Path(args.db).parent.mkdir(parents=True, exist_ok=True)
     return int(args.func(args))
 

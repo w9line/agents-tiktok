@@ -34,6 +34,7 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Saved periodic searches with SQLite next-run state, deduplicated dispatch and run journal | implemented + tested; MCP create/list/toggle/run/history; adapter-bound |
 | Direct Jev SystemOne `noul`, LiteLLM Jev decisions, and GigaChat adapters | implemented; fake-transport/job tested; direct SystemOne synthetic inference verified live |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
+| Anonymous public read-only corpus UI | implemented; GET-only sanitized SQLite search, see [public UI safety notes](docs/PUBLIC_READ_ONLY_UI.md) |
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
 
 `DiscoveryAdapterRouter` wraps source adapters: for the standard `--live` CLI
