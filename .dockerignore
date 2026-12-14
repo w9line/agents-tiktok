@@ -16,3 +16,9 @@ data
 *.sqlite3-wal
 *.sqlite3-shm
 .scratch
+# Exclude scratch worktrees and local browser state (including potentially
+# credential-bearing browser profiles) from every Docker build context.
+scratch
+.cache
+**/browser-profile
+**/.cache

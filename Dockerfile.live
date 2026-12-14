@@ -1,0 +1,108 @@
+# agents-tiktok LIVE container image (opt-in).
+#
+# This image adds the *live* collection path on top of the fixture runtime:
+#   - tokscrape 0.5.1 (MIT) with its Patchright browser extra, pinned exactly
+#   - Patchright `1.64.4` and headless Chrome for Testing `156.0.8078.4`,
+#     downloaded by that exact Patchright release
+#
+# It is deliberately a separate image from the fixture runtime so a live deploy
+# never silently falls back to fixtures, and the heavier browser layer is not
+# part of the default `Dockerfile` build.
+#
+# Hard rules baked into this file:
+#   * No secrets. The browser egress proxy is injected at RUN time through
+#     TIKTOK_PROXY (default empty). Credentials, if any, live only in the
+#     invoking environment, never in this file or the image.
+#   * Runtime runs as non-root (uid 10001) and is read-only capable; writable
+#     state lives only in the DB volume (/data), the browser profile
+#     (/home/agents/.cache/agents-tiktok), and a bounded /tmp cache tmpfs.
+#   * Network egress for TikTok is NOT wired here: attach the container to the
+#     VPN route at run time (see docker-compose.live.yml). Direct egress from a
+#     default bridge is blocked; the image itself makes no external calls at
+#     runtime beyond the configured proxy.
+#
+# Pin discipline: tokscrape and patchright are pinned to exact versions below.
+# Bump both together and re-run scripts/test-container-live.sh.
+
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS live-base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    AGENTS_TIKTOK_DB=/data/corpus.sqlite3 \
+    # Keep the downloaded browser in a stable, non-root-writable location.
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    # Chromium writes its Crashpad profile/config outside the browser profile.
+    XDG_CONFIG_HOME=/tmp/.config \
+    XDG_CACHE_HOME=/tmp/.cache \
+    XDG_DATA_HOME=/tmp/.local/share \
+    # Anonymous persistent browser profile lives on the writable home cache.
+    TIKTOK_PROFILE_DIR=/home/agents/.cache/agents-tiktok/browser-profile
+
+# Pinned live dependencies. The base package itself is installed from source.
+
+WORKDIR /app
+
+# System libraries required by headless Chromium (Debian slim). Kept minimal
+# but complete enough for Patchright's Chromium to launch without X. Fonts are
+# required for a realistic render and stable API signing.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+        libdrm2 libdbus-1-3 libxkbcommon0 libxcomposite1 libxdamage1 \
+        libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2 \
+        libglib2.0-0 libexpat1 libuuid1 libsecret-1-0 \
+        fonts-liberation fontconfig \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy runtime code and the narrowly scoped egress relay/MCP smoke utility.
+# Tests/fixtures are copied only into the test target, never the live service.
+COPY pyproject.toml README.md ./
+COPY src ./src
+# Install the package, then the pinned live extra and download Chromium.
+RUN pip install --no-cache-dir . \
+    && pip install --no-cache-dir \
+        "tokscrape[playwright]==0.5.1" \
+        "patchright==1.64.4" \
+    && python -m patchright install chromium \
+    && python - <<'PY'
+# Fail the build if the live path cannot even import — never ship a "live"
+# image that would silently fall back at run time.
+import tokscrape, patchright
+from tokscrape.browser import TikTokBrowser
+from tokscrape.search import iter_search_videos
+from tokscrape.comments import iter_comments
+print("tokscrape import OK", getattr(tokscrape, "__version__", "?"))
+print("patchright", patchright.__file__)
+PY
+
+# Runtime relay and opt-in verification helpers do not invalidate the expensive
+# pinned dependency/browser layer when the smoke scripts change.
+COPY scripts/proxy-relay.py scripts/browser-proxy-smoke.py scripts/live-mcp-smoke.py scripts/verify-live-db.py ./scripts/
+
+# Non-root runtime user. Everything the browser writes lives under its home
+# cache; the DB lives on /data.
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin --home-dir /home/agents agents \
+    && mkdir -p /data /opt/ms-playwright /home/agents/.cache/agents-tiktok \
+    && chown -R 10001:10001 /data /home/agents/.cache/agents-tiktok \
+    && chmod -R a+rX /opt/ms-playwright \
+    && chmod -R a+rX /app
+VOLUME ["/data"]
+
+# --- Dev/test target; offline pytest + live-import smoke. ---
+FROM live-base AS test
+USER root
+RUN pip install --no-cache-dir 'pytest>=8.0' 'ruff>=0.5'
+COPY tests ./tests
+COPY ui ./ui
+RUN chmod -R a+rX /app
+USER 10001:10001
+CMD ["python", "-m", "pytest", "-q"]
+
+# --- Live runtime: the default final stage. Serves a live browser + index
+# fallback adapter. Proxy is supplied at run time via TIKTOK_PROXY. ---
+FROM live-base AS live
+USER 10001:10001
+EXPOSE 8080
+# Bind all interfaces *inside* the container; the published host port is
+# loopback-only in docker-compose.live.yml. Uses the built-in live adapter.
+CMD ["python", "-m", "agents_tiktok", "serve", "--host", "0.0.0.0", "--port", "8080", "--live", "--videos", "10", "--comments", "20"]

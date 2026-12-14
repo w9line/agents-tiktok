@@ -1,0 +1,133 @@
+# Opt-in live deployment. This file is intentionally separate from the
+# fixture-backed docker-compose.yml; no fixture is mounted or selected here.
+#
+# The collector runs on an internal bridge with no direct internet route. A
+# constrained host-network sidecar listens only on that bridge's private
+# gateway, forwarding TCP to an already-running loopback VPN HTTP proxy. Nothing
+# is published on a public interface. No credentials/secrets are in this file.
+
+services:
+  vpn-egress-relay:
+    image: agents-tiktok:live-0.1.0
+    build:
+      context: .
+      dockerfile: Dockerfile.live
+      target: live
+    network_mode: host
+    command:
+      - python
+      - /app/scripts/proxy-relay.py
+      - --listen
+      - "${LIVE_EGRESS_GATEWAY:-10.250.250.1}:${LIVE_EGRESS_RELAY_PORT:-18088}"
+      - --upstream
+      - "${HOST_VPN_PROXY_UPSTREAM:-127.0.0.1:10808}"
+      - --allow-subnet
+      - "${LIVE_EGRESS_SUBNET:-10.250.250.0/24}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 128m
+    cpus: 0.25
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m,uid=10001,gid=10001
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; s=socket.create_connection(('${LIVE_EGRESS_GATEWAY:-10.250.250.1}', ${LIVE_EGRESS_RELAY_PORT:-18088}), 2); s.close()"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  agents-tiktok-live:
+    image: agents-tiktok:live-0.1.0
+    build:
+      context: .
+      dockerfile: Dockerfile.live
+      target: live
+    depends_on:
+      vpn-egress-relay:
+        condition: service_healthy
+    command:
+      - python
+      - -m
+      - agents_tiktok
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --live
+      - --videos
+      - "10"
+      - --comments
+      - "20"
+    ports:
+      - "127.0.0.1:${AGENTS_TIKTOK_LIVE_PORT:-18081}:8080"
+    environment:
+      AGENTS_TIKTOK_DB: /data/corpus.sqlite3
+      TIKTOK_PROXY: "http://${LIVE_EGRESS_GATEWAY:-10.250.250.1}:${LIVE_EGRESS_RELAY_PORT:-18088}"
+      HTTP_PROXY: "http://${LIVE_EGRESS_GATEWAY:-10.250.250.1}:${LIVE_EGRESS_RELAY_PORT:-18088}"
+      HTTPS_PROXY: "http://${LIVE_EGRESS_GATEWAY:-10.250.250.1}:${LIVE_EGRESS_RELAY_PORT:-18088}"
+      http_proxy: "http://${LIVE_EGRESS_GATEWAY:-10.250.250.1}:${LIVE_EGRESS_RELAY_PORT:-18088}"
+      https_proxy: "http://${LIVE_EGRESS_GATEWAY:-10.250.250.1}:${LIVE_EGRESS_RELAY_PORT:-18088}"
+      ALL_PROXY: "http://${LIVE_EGRESS_GATEWAY:-10.250.250.1}:${LIVE_EGRESS_RELAY_PORT:-18088}"
+      all_proxy: "http://${LIVE_EGRESS_GATEWAY:-10.250.250.1}:${LIVE_EGRESS_RELAY_PORT:-18088}"
+      NO_PROXY: 127.0.0.1,localhost
+      no_proxy: 127.0.0.1,localhost
+      TIKTOK_PROFILE_DIR: /home/agents/.cache/agents-tiktok/browser-profile
+      XDG_CONFIG_HOME: /tmp/.config
+      COMMENT_ANALYSIS_JOB_TIMEOUT_SECONDS: "180"
+    volumes:
+      - corpus:/data
+      - browser-profile:/home/agents/.cache/agents-tiktok
+    networks:
+      live_egress: {}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2.0
+    shm_size: 256m
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 2048
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m,uid=10001,gid=10001
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).read()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+networks:
+  live_egress:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${LIVE_EGRESS_SUBNET:-10.250.250.0/24}"
+          gateway: "${LIVE_EGRESS_GATEWAY:-10.250.250.1}"
+
+volumes:
+  corpus:
+  browser-profile:
