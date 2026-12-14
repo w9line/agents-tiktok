@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -119,6 +119,31 @@ CREATE TABLE IF NOT EXISTS evidence (
 );
 
 CREATE INDEX IF NOT EXISTS idx_evidence_object ON evidence(object_type, object_id);
+
+-- Advisory model annotations are separate from source comments and their
+-- evidence. A failed model call can never erase or relabel collected corpus.
+CREATE TABLE IF NOT EXISTS comment_analysis (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id              INTEGER NOT NULL REFERENCES collection_run(id) ON DELETE CASCADE,
+    comment_id          INTEGER NOT NULL REFERENCES comment(id) ON DELETE CASCADE,
+    source_evidence_id  INTEGER NOT NULL REFERENCES evidence(id) ON DELETE CASCADE,
+    provider            TEXT NOT NULL,
+    model               TEXT NOT NULL,
+    prompt_version      TEXT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN ('analyzed','error')),
+    decision            TEXT CHECK (decision IN ('relevant','not_relevant','insufficient_context')),
+    score               REAL CHECK (score IS NULL OR score BETWEEN 0 AND 1),
+    confidence          REAL CHECK (confidence IS NULL OR confidence BETWEEN 0 AND 1),
+    rationale           TEXT,
+    evidence_quote      TEXT,
+    raw_input_json      TEXT NOT NULL,
+    raw_response_json   TEXT,
+    error               TEXT,
+    created_at          TEXT NOT NULL,
+    UNIQUE (run_id, comment_id, provider, model, prompt_version)
+);
+CREATE INDEX IF NOT EXISTS idx_comment_analysis_run ON comment_analysis(run_id, comment_id);
+CREATE INDEX IF NOT EXISTS idx_comment_analysis_decision ON comment_analysis(run_id, decision);
 
 -- A finding is a derived statement. ``claim_type`` keeps confirmed facts,
 -- personal reports, hearsay and unknowns apart instead of blending them.

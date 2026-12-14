@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -81,6 +82,23 @@ from .sources import SEARCH_PROFILES, SourceAdapter
 
 logger = logging.getLogger(__name__)
 MAX_SCHEDULED_PER_POLL = 8
+DEFAULT_JOB_TIMEOUT_SECONDS = 30.0
+DEFAULT_ANALYSIS_JOB_TIMEOUT_SECONDS = 1800.0
+
+
+def _default_job_timeout() -> float:
+    configured = os.environ.get("COMMENT_ANALYSIS_JOB_TIMEOUT_SECONDS")
+    if configured is not None:
+        try:
+            value = float(configured)
+        except ValueError as exc:
+            raise ValueError("COMMENT_ANALYSIS_JOB_TIMEOUT_SECONDS must be a positive number") from exc
+        if value <= 0:
+            raise ValueError("COMMENT_ANALYSIS_JOB_TIMEOUT_SECONDS must be a positive number")
+        return value
+    if os.environ.get("COMMENT_ANALYSIS_PROVIDER", "").strip():
+        return DEFAULT_ANALYSIS_JOB_TIMEOUT_SECONDS
+    return DEFAULT_JOB_TIMEOUT_SECONDS
 
 QUEUED = "queued"
 RUNNING = "running"
@@ -225,7 +243,7 @@ class JobRunner:
         adapter_factory: Callable[[], SourceAdapter],
         *,
         max_concurrency: int = 2,
-        job_timeout: float = 30.0,
+        job_timeout: float | None = None,
         max_queue: int = 32,
         max_jobs_per_submitter: int = 16,
         poll_interval: float = 0.02,
@@ -235,6 +253,7 @@ class JobRunner:
     ) -> None:
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be at least 1")
+        job_timeout = _default_job_timeout() if job_timeout is None else float(job_timeout)
         if job_timeout <= 0:
             raise ValueError("job_timeout must be positive")
         if max_queue < 1:

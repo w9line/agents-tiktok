@@ -51,6 +51,7 @@ def test_gigachat_analyzes_each_comment_with_video_and_parent_context_and_keeps_
         transcript="Try QuickCart today",
         ocr="QuickCart app",
         raw={"source_payload": "video-original"},
+        research_query="delivery apps that people recommend",
     )
     comments = [
         CommentInput("c-parent", "QuickCart", raw={"source_payload": "parent-original"}),
@@ -77,6 +78,8 @@ def test_gigachat_analyzes_each_comment_with_video_and_parent_context_and_keeps_
         assert payload["response_format"] == {"type": "json_object"}
         assert "Authorization" not in headers
         assert "How I order lunch" in payload["messages"][1]["content"]
+        assert "delivery apps that people recommend" in payload["messages"][1]["content"]
+        assert "Recall-first" in payload["messages"][0]["content"]
     assert "QuickCart" in transport.calls[1][1]["messages"][1]["content"]
 
 
@@ -163,7 +166,13 @@ def test_jev_uses_litellm_decisions_contract_and_preserves_parent_context():
         transport=transport,
         sleep=lambda _: None,
     )
-    video = VideoContext("v1", description="Video description", transcript="transcript", ocr="OCR")
+    video = VideoContext(
+        "v1",
+        description="Video description",
+        transcript="transcript",
+        ocr="OCR",
+        research_query="delivery apps",
+    )
     comments = [
         CommentInput("parent", "Original parent text"),
         CommentInput("reply", "Unrelated comment", parent_comment_id="parent", raw={"source": "raw"}),
@@ -204,6 +213,8 @@ def test_jev_uses_litellm_decisions_contract_and_preserves_parent_context():
     assert '"comment_id": "parent"' in context_text
     assert "Original parent text" in context_text
     assert "Video description" in context_text and "transcript" in context_text and "OCR" in context_text
+    assert "delivery apps" in context_text
+    assert "Recall-first" in question["instructions"]
     assert headers == {}
     assert "chat/completions" not in url
 

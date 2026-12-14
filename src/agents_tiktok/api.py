@@ -303,6 +303,9 @@ def _run_results(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
             (run_id,),
         ).fetchall()
     ]
+    analyses_by_comment: dict[int, list[dict[str, Any]]] = {}
+    for analysis in Repository(conn).comment_analyses_for_run(run_id):
+        analyses_by_comment.setdefault(int(analysis["comment_id"]), []).append(analysis)
     videos = []
     for vid in video_ids:
         row = conn.execute(
@@ -315,15 +318,19 @@ def _run_results(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
         item["evidence_ids"] = [
             e["id"] for e in Repository(conn).evidence_for("video", vid) if e["run_id"] == run_id
         ]
-        item["comments"] = [
-            dict(c)
-            for c in conn.execute(
-                "SELECT c.id, c.source_id, c.author, c.text, c.parent_source_id, c.like_count "
-                "FROM comment c JOIN evidence e ON e.object_type = 'comment' AND e.object_id = c.id "
-                "WHERE e.run_id = ? AND c.video_id = ? ORDER BY c.id",
-                (run_id, vid),
-            ).fetchall()
-        ]
+        comments = conn.execute(
+            "SELECT c.id, c.source_id, c.author, c.text, c.parent_source_id, c.like_count, "
+            "e.id AS source_evidence_id "
+            "FROM comment c JOIN evidence e ON e.object_type = 'comment' AND e.object_id = c.id "
+            "WHERE e.run_id = ? AND c.video_id = ? ORDER BY c.id",
+            (run_id, vid),
+        ).fetchall()
+        item["comments"] = []
+        for comment_row in comments:
+            comment = dict(comment_row)
+            comment["evidence_ids"] = [int(comment.pop("source_evidence_id"))]
+            comment["analysis"] = analyses_by_comment.get(int(comment["id"]), [])
+            item["comments"].append(comment)
         videos.append(item)
     return {"run_id": run_id, "videos": videos}
 
@@ -337,7 +344,7 @@ def serve(
     *,
     runner: JobRunner | None = None,
     max_concurrency: int = 2,
-    job_timeout: float = 30.0,
+    job_timeout: float | None = None,
     max_queue: int = 32,
     source: str | None = None,
 ) -> ThreadingHTTPServer:

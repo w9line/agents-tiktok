@@ -18,6 +18,7 @@ from typing import Any, Literal, Protocol
 
 Decision = Literal["relevant", "not_relevant", "insufficient_context"]
 DECISIONS = ("relevant", "not_relevant", "insufficient_context")
+ANALYSIS_PROMPT_VERSION = "comment-relevance-recall-v1"
 
 # Contract enforced locally for both model paths; a score is not a calibrated
 # probability. `insufficient_context` is an explicit abstention, not a negative.
@@ -63,6 +64,7 @@ class VideoContext:
     transcript: str = ""
     ocr: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    research_query: str = ""
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,7 @@ class CommentAnalysis:
     # Model-reported confidence, only when the provider actually returns one.
     # Never synthesized: stays ``None`` when the endpoint does not report it.
     confidence: float | None = None
+    prompt_version: str = ANALYSIS_PROMPT_VERSION
 
 
 class JsonTransport(Protocol):
@@ -264,6 +267,7 @@ class _PerCommentAdapter:
         raw_input = {
             "video": {
                 "video_id": video.video_id,
+                "research_query": video.research_query,
                 "description": video.description,
                 "transcript": video.transcript,
                 "ocr": video.ocr,
@@ -403,12 +407,16 @@ def _messages(video: VideoContext, comment: CommentInput, parent_text: str | Non
     system = (
         "Assess relevance of this single TikTok comment to the research query. "
         "Use the video description, transcript, OCR, and parent comment as context. "
-        "Do not infer missing context. Short names, slang, and indirect replies may be relevant. "
+        "Recall-first: short names, slang, indirect replies, and plausible matches are important. "
+        "Choose relevant when there is plausible supporting evidence; choose insufficient_context "
+        "when a short or ambiguous mention could be relevant but context is missing. Choose "
+        "not_relevant only when clearly unrelated. Do not infer missing context or exclude comments. "
         "Return only a JSON object matching the supplied schema. Scores are heuristic, not probabilities."
     )
     input_data = {
         "video": {
             "id": video.video_id,
+            "research_query": video.research_query,
             "description": video.description,
             "transcript": video.transcript,
             "ocr": video.ocr,
@@ -488,11 +496,12 @@ def _decisions_questions() -> list[dict[str, Any]]:
             "type": "choice",
             "name": RELEVANCE_QUESTION,
             "instructions": (
-                "Classify this single TikTok comment's relevance to the research "
+                "Recall-first: classify this single TikTok comment's relevance to the research "
                 "query using the provided video description, transcript, OCR, and "
-                "parent comment. Use 'relevant' only with supporting evidence; "
-                "use 'insufficient_context' when context needed to decide is missing; "
-                "otherwise use 'not_relevant'. Do not infer missing context."
+                "parent comment. Prefer 'relevant' when there is plausible supporting evidence, "
+                "and 'insufficient_context' when a short or ambiguous mention could be relevant "
+                "but context is missing. Use 'not_relevant' only for clearly unrelated comments. "
+                "Do not infer missing context. These are advisory labels; do not filter corpus records."
             ),
             "choices": [
                 {"value": "relevant", "description": "The comment bears on the research query."},
@@ -517,6 +526,7 @@ def _decisions_input(
     context = {
         "video": {
             "video_id": video.video_id,
+            "research_query": video.research_query,
             "description": video.description,
             "transcript": video.transcript,
             "ocr": video.ocr,

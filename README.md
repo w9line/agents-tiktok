@@ -31,7 +31,7 @@ Provenance-first research corpus for **agent-accessible** TikTok search.
 | Provider-neutral discovery retries/failover and attempt tracing | implemented + offline tested; `--live` uses browser then search-index fallback |
 | MCP stdio tools: async start, job status/cancel/results, corpus, evidence | implemented + tested; explicit `--live` or `--fixture`; adapter-derived provenance |
 | Saved periodic searches with SQLite next-run state, deduplicated dispatch and run journal | implemented + tested; MCP create/list/toggle/run/history; adapter-bound |
-| Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; not wired into jobs |
+| Per-comment GigaChat and Jev decision adapters | implemented + adapter-tested; optional job wiring persists advisory results and errors |
 | Browser UI and provenance/evidence graph | implemented; local evidence links only, see [UI notes](ui/README.md) |
 | Docker image and isolated container checks | implemented; default API is fixture-backed; see [deployment](docs/DEPLOYMENT.md) |
 

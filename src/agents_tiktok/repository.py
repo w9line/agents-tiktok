@@ -244,6 +244,109 @@ class Repository:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def comment_analysis_targets(
+        self, run_id: int, source: str, video_source_id: str
+    ) -> dict[str, dict[str, int]]:
+        """Return this run's stored comment IDs and exact evidence IDs for one video."""
+        rows = self.conn.execute(
+            "SELECT c.source_id, c.id AS comment_id, e.id AS evidence_id "
+            "FROM comment c JOIN video v ON v.id = c.video_id "
+            "JOIN evidence e ON e.object_type = 'comment' AND e.object_id = c.id AND e.run_id = ? "
+            "WHERE v.source = ? AND v.source_id = ? ORDER BY c.id",
+            (run_id, source, video_source_id),
+        ).fetchall()
+        return {
+            str(row["source_id"]): {
+                "comment_id": int(row["comment_id"]),
+                "source_evidence_id": int(row["evidence_id"]),
+            }
+            for row in rows
+        }
+
+    def add_comment_analysis(
+        self,
+        *,
+        run_id: int,
+        comment_id: int,
+        source_evidence_id: int,
+        provider: str,
+        model: str,
+        prompt_version: str,
+        status: str,
+        decision: str | None,
+        score: float | None,
+        confidence: float | None,
+        rationale: str | None,
+        evidence_quote: str | None,
+        raw_input: dict[str, Any],
+        raw_response: dict[str, Any] | None,
+        error: str | None,
+    ) -> None:
+        """Persist one advisory annotation linked to the exact collected comment evidence."""
+        if status not in {"analyzed", "error"}:
+            raise ValueError(f"invalid analysis status: {status}")
+        if status == "analyzed" and decision not in {
+            "relevant",
+            "not_relevant",
+            "insufficient_context",
+        }:
+            raise ValueError("analyzed comment requires a supported decision")
+        if status == "error" and decision is not None:
+            raise ValueError("failed analysis cannot carry a decision")
+        linked = self.conn.execute(
+            "SELECT 1 FROM evidence WHERE id = ? AND run_id = ? AND object_type = 'comment' "
+            "AND object_id = ?",
+            (source_evidence_id, run_id, comment_id),
+        ).fetchone()
+        if linked is None:
+            raise ValueError("analysis source evidence must cite this comment in this run")
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO comment_analysis("
+                "run_id, comment_id, source_evidence_id, provider, model, prompt_version, status, "
+                "decision, score, confidence, rationale, evidence_quote, raw_input_json, raw_response_json, "
+                "error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(run_id, comment_id, provider, model, prompt_version) DO UPDATE SET "
+                "source_evidence_id = excluded.source_evidence_id, status = excluded.status, "
+                "decision = excluded.decision, score = excluded.score, confidence = excluded.confidence, "
+                "rationale = excluded.rationale, evidence_quote = excluded.evidence_quote, "
+                "raw_input_json = excluded.raw_input_json, raw_response_json = excluded.raw_response_json, "
+                "error = excluded.error, created_at = excluded.created_at",
+                (
+                    run_id,
+                    comment_id,
+                    source_evidence_id,
+                    provider,
+                    model,
+                    prompt_version,
+                    status,
+                    decision,
+                    score,
+                    confidence,
+                    rationale,
+                    evidence_quote,
+                    json.dumps(raw_input, ensure_ascii=False, sort_keys=True, default=str),
+                    json.dumps(raw_response, ensure_ascii=False, sort_keys=True, default=str)
+                    if raw_response is not None
+                    else None,
+                    error,
+                    utcnow(),
+                ),
+            )
+
+    def comment_analyses_for_run(self, run_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM comment_analysis WHERE run_id = ? ORDER BY comment_id, id", (run_id,)
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["raw_input"] = json.loads(item.pop("raw_input_json"))
+            raw_response = item.pop("raw_response_json")
+            item["raw_response"] = json.loads(raw_response) if raw_response is not None else None
+            result.append(item)
+        return result
+
     # --------------------------------------------------------------- ingest
     def ingest_batch(self, run_id: int, batch: CollectionBatch) -> IngestStats:
         """Persist one collector batch atomically.

@@ -73,6 +73,24 @@ def _wait_terminal(runner: JobRunner, job_id: int, timeout: float = 3.0) -> dict
     raise AssertionError(f"job {job_id} did not finish: {runner.status(job_id)}")
 
 
+def test_model_analysis_job_timeout_uses_env_setting(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMMENT_ANALYSIS_PROVIDER", "jev")
+    monkeypatch.delenv("COMMENT_ANALYSIS_JOB_TIMEOUT_SECONDS", raising=False)
+    default_runner = JobRunner(str(tmp_path / "model-timeout-default.sqlite3"), ErrorAdapter)
+    try:
+        assert default_runner.job_timeout == 1800
+    finally:
+        default_runner.shutdown(drain=False)
+
+    monkeypatch.setenv("COMMENT_ANALYSIS_JOB_TIMEOUT_SECONDS", "240")
+    runner = JobRunner(str(tmp_path / "model-timeout-override.sqlite3"), ErrorAdapter)
+    try:
+        assert runner.job_timeout == 240
+    finally:
+        runner.shutdown(drain=False)
+
+
+
 def test_mcp_start_is_nonblocking_and_job_id_retrieves_completion(tmp_path, fixture_path):
     db_path = tmp_path / "async-mcp.sqlite3"
     conn = connect(db_path)

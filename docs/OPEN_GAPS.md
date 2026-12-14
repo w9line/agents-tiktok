@@ -24,17 +24,8 @@ Ordered by what blocks the most value.
 4. **Research API eligibility.** TikTok Research API access is restricted to
    approved research use. Whether this service qualifies is unresolved; do not
    assume it.
-5. **Job/model wiring and analysis validation.** GigaChat and explicit Jev
-   adapters now exist and have isolated fake-transport tests, but `run_job`
-   does not invoke them or persist per-comment decisions. The required pipeline
-   still needs per-comment decisions with video + parent context, no lossy
-   embedding prefilter, raw comments retained regardless of score,
-   `insufficient_context` abstention, threshold calibration on a separate split
-   and evaluation on an untouched test split.
-6. **Jev vs GigaChat experiment.** Not run. The Jev adapter follows LiteLLM's
-   documented `/v1/decisions` contract, but the live gateway alias and inference
-   remain unverified; do not claim model availability without an authorized
-   request and response.
+5. **Job/model wiring and analysis validation.** Optional `COMMENT_ANALYSIS_PROVIDER=jev|gigachat` is now wired through `run_job`: after each committed collection batch it sends all unique comments in bounded local chunks with video/query/available parent context and stores advisory per-comment outputs separately, linked to run evidence. No encoder prefilter or decision threshold drops comments; failures are stored without rolling back source records. Verification is synthetic/fake-transport only. The reported pilot recall was 5/11 with five failed requests after prompt changes, so no quality claim is supported. A fixed manually labeled corpus, separate threshold-calibration split and untouched test split are still required.
+6. **Jev vs GigaChat experiment.** Not run. The Jev adapter follows LiteLLM's documented `/v1/decisions` contract, but the live gateway alias and inference remain unverified; do not claim model availability without an authorized request and response. The pilot metrics are not a controlled comparison.
 7. **Async MCP / job execution.** Async MCP and HTTP execution, persisted
    status/results, cancellation, bounded queue/concurrency and timeouts are
    implemented. MCP and HTTP jobs record selected adapter provenance; MCP has
