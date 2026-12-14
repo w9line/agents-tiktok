@@ -45,7 +45,8 @@ Guarantees
 * **403/challenge handling**: an HTTP 403 status (regardless of reason text), a
   CAPTCHA or challenge response is a non-retryable stop for the whole backfill,
   recorded with a bounded error and the durable checkpoint; transient errors
-  retry with bounded backoff.
+  (including truncated reads such as ``IncompleteRead`` and dropped connections
+  such as ``RemoteDisconnected``/connection reset) retry with bounded backoff.
 
 The API client is injectable (:class:`CommentPageFetcher` / ``client=``) so all
 tests run fully offline.
@@ -53,6 +54,7 @@ tests run fully offline.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -93,6 +95,16 @@ MAX_TRACE_ERROR_CHARS = 160
 
 TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 BLOCK_TOKENS = ("captcha", "challenge", "forbidden", "http 403", "status 403", "status_code=403")
+# Transport-level read/connection faults that leave no valid page behind and
+# are safe to retry within the existing bounded retry/pacing/deadline budget.
+TRANSIENT_TRANSPORT_ERRORS = (
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+)
 
 
 class BackfillError(RuntimeError):
@@ -1151,8 +1163,18 @@ def _is_retryable(exc: Exception) -> bool:
         return True
     if isinstance(exc, urllib.error.URLError):
         return True
+    if isinstance(exc, TRANSIENT_TRANSPORT_ERRORS):
+        return True
     return any(
-        token in text for token in ("timeout", "timed out", "connection reset", "temporarily unavailable")
+        token in text
+        for token in (
+            "timeout",
+            "timed out",
+            "connection reset",
+            "temporarily unavailable",
+            "incompleteread",
+            "remote end closed connection",
+        )
     )
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 
@@ -626,6 +627,110 @@ def test_403_detected_by_status_even_with_benign_phrase(conn, tmp_path):
     assert report.status == "failed"
     assert report.stop_reason == "blocked"
     assert len(client.calls) == 1
+
+
+def test_incomplete_read_is_retried_once_then_succeeds(conn, tmp_path):
+    _seed_video(conn, VIDEO_ID)
+
+    class IncompleteReadOnce:
+        def __init__(self):
+            self.calls = []
+            self.failed = False
+
+        def fetch_page(self, video_id, cursor, count, **kwargs):
+            self.calls.append((video_id, cursor, count))
+            if not self.failed:
+                self.failed = True
+                raise http.client.IncompleteRead(b"partial", 102851)
+            return {
+                "status_code": 0,
+                "comments": [_comment("c1")],
+                "cursor": 20,
+                "has_more": 0,
+            }
+
+        def fetch_reply_page(self, video_id, parent_id, cursor, count, **kwargs):
+            raise AssertionError("no reply requests expected")
+
+    client = IncompleteReadOnce()
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+
+    report = TikTokCommentBackfill(
+        conn,
+        client,
+        limits=_limits(max_retries=2, retry_base_seconds=1.0),
+        checkpoint_path=tmp_path / "incomplete-read.json",
+        sleep=sleep,
+    ).run()
+
+    assert report.status == "succeeded"
+    assert report.api_attempts == 2
+    assert report.api_pages == 1
+    assert report.comments_accepted == 1
+    assert report.errors == []
+    assert client.calls == [(VIDEO_ID, 0, 20), (VIDEO_ID, 0, 20)]
+    # Retry backoff honored; the pacing interval is applied as well.
+    assert 1.0 in slept
+    assert conn.execute("SELECT COUNT(*) FROM comment").fetchone()[0] == 1
+
+
+def test_transient_transport_errors_are_bounded_by_max_retries(conn, tmp_path):
+    _seed_video(conn, VIDEO_ID)
+
+    class DisconnectOnce:
+        def __init__(self):
+            self.calls = []
+            self.failed = False
+
+        def fetch_page(self, video_id, cursor, count, **kwargs):
+            self.calls.append((video_id, cursor, count))
+            if not self.failed:
+                self.failed = True
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return {"status_code": 0, "comments": [_comment("c1")], "cursor": 20, "has_more": 0}
+
+        def fetch_reply_page(self, video_id, parent_id, cursor, count, **kwargs):
+            raise AssertionError("no reply requests expected")
+
+    report = TikTokCommentBackfill(
+        conn,
+        DisconnectOnce(),
+        limits=_limits(max_retries=1, retry_base_seconds=0),
+        checkpoint_path=tmp_path / "disconnect-once.json",
+        sleep=lambda _seconds: None,
+    ).run()
+
+    assert report.status == "succeeded"
+    assert report.api_attempts == 2
+    assert report.comments_accepted == 1
+
+    class AlwaysIncomplete:
+        def __init__(self):
+            self.calls = []
+
+        def fetch_page(self, video_id, cursor, count, **kwargs):
+            self.calls.append((video_id, cursor, count))
+            raise http.client.IncompleteRead(b"partial", 100)
+
+        def fetch_reply_page(self, video_id, parent_id, cursor, count, **kwargs):
+            raise AssertionError("no reply requests expected")
+
+    bounded = AlwaysIncomplete()
+    failed = TikTokCommentBackfill(
+        conn,
+        bounded,
+        limits=_limits(max_retries=2, retry_base_seconds=0),
+        checkpoint_path=tmp_path / "incomplete-always.json",
+        sleep=lambda _seconds: None,
+    ).run()
+
+    assert failed.status == "failed"
+    assert failed.stop_reason == "request_failed"
+    assert len(bounded.calls) == 3  # 1 initial attempt + max_retries=2
+    assert "IncompleteRead" in failed.errors[-1]
 
 
 def test_cli_comment_backfill_has_no_proxy_argument():
