@@ -38,6 +38,24 @@ HANDLE_PATTERN = re.compile(r"[A-Za-z0-9._]{1,64}\Z")
 VIDEO_PATH_PATTERN = re.compile(r"/@([A-Za-z0-9._]{1,64})/video/([0-9]{5,25})\Z")
 ALLOWED_VIDEO_HOSTS = {"tiktok.com", "www.tiktok.com"}
 MAX_INVALID_DETAILS = 50
+MAX_INDEX_DESCRIPTION_CHARS = 1200
+INDEX_DESCRIPTION_LABEL = "[Unverified web-search-index snippet]"
+
+
+def _index_description(observations: tuple[dict[str, Any], ...]) -> str:
+    """Return the best bounded index snippet, labeled as unverified."""
+    choices = []
+    for observation in observations:
+        text = " — ".join(
+            part.strip()
+            for part in (observation["title"], observation["snippet"])
+            if part.strip()
+        )
+        if text:
+            choices.append(text)
+    best = max(choices, key=len, default="")
+    prefix = f"{INDEX_DESCRIPTION_LABEL} "
+    return (prefix + best)[:MAX_INDEX_DESCRIPTION_CHARS]
 
 
 @dataclass(frozen=True)
@@ -81,9 +99,9 @@ class Candidate:
             source_id=self.video_id,
             url=self.url,
             author=self.handle,
-            # Index titles/snippets are deliberately not populated as TikTok
-            # descriptions; they remain explicitly unverified in raw_json.
-            description=None,
+            # Keep the search-index text searchable, but label it so it cannot
+            # be mistaken for verified TikTok-native description content.
+            description=_index_description(self.observations),
             raw=raw,
         )
         return VideoWithComments(video=video, comments=())
@@ -160,7 +178,7 @@ def _video_for_import(conn: sqlite3.Connection, candidate: Candidate) -> VideoWi
         source_id=video.source_id,
         url=existing["url"] or video.url,
         author=existing["author"] or video.author,
-        description=existing["description"],
+        description=existing["description"] or video.description,
         published_at=existing["published_at"],
         raw=_merge_existing_raw(existing["raw_json"], video.raw),
     )
