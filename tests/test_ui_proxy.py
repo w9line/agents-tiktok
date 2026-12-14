@@ -83,6 +83,50 @@ def test_proxy_exercises_real_api_routes_with_fixture_records(tmp_path):
         with urlopen(f"{base}/api/findings") as response:
             assert json.loads(response.read())["findings"] == []
 
+        schedule_request = Request(
+            f"{base}/api/schedules",
+            data=json.dumps({
+                "query": "saved by UI proxy",
+                "profile": "quick",
+                "interval_seconds": 3600,
+                "enabled": False,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(schedule_request) as response:
+            created = json.loads(response.read())
+            assert response.status == 201
+            schedule_id = created["schedule"]["id"]
+            assert created["schedule"]["source"] == "fixture"
+        with urlopen(f"{base}/api/schedules") as response:
+            assert json.loads(response.read())["schedules"][0]["id"] == schedule_id
+        enabled_request = Request(
+            f"{base}/api/schedules/{schedule_id}/enabled",
+            data=json.dumps({"enabled": True}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(enabled_request) as response:
+            assert json.loads(response.read())["schedule"]["enabled"] is True
+        run_request = Request(f"{base}/api/schedules/{schedule_id}/run", data=b"{}", method="POST")
+        with urlopen(run_request) as response:
+            queued = json.loads(response.read())
+            assert response.status == 202
+            assert queued["source"] == "fixture"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with urlopen(f"{base}/api/jobs/{queued['job_id']}") as response:
+                report = json.loads(response.read())
+            if report["job"]["terminal"]:
+                break
+            time.sleep(0.01)
+        assert report["job"]["status"] == "succeeded"
+        with urlopen(f"{base}/api/schedules/{schedule_id}/history") as response:
+            history = json.loads(response.read())
+            assert history["summary"] == {"total": 1, "succeeded": 1}
+            assert history["runs"][0]["source"] == "fixture"
+
         request = Request(
             f"{base}/api/jobs",
             data=json.dumps({"query": "second fixture job", "profile": "quick"}).encode(),
@@ -92,11 +136,11 @@ def test_proxy_exercises_real_api_routes_with_fixture_records(tmp_path):
         with urlopen(request) as response:
             posted = json.loads(response.read())
             assert response.status == 202
-            assert posted["job_id"] == 2 and posted["status"] == "queued"
+            assert posted["job_id"] == 3 and posted["status"] == "queued"
             assert posted["execution"] == "background"
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            with urlopen(f"{base}/api/jobs/2") as response:
+            with urlopen(f"{base}/api/jobs/3") as response:
                 report = json.loads(response.read())
             if report["job"]["terminal"]:
                 break
@@ -127,6 +171,10 @@ def test_ui_static_files_are_served():
             assert "Evidence graph" not in js
             assert "function buildGraph" in js
             assert "Cancel job" in js
+            assert 'id="schedule-form"' in html
+            assert "function loadSchedules" in js
+            assert "function renderScheduleHistory" in js
+            assert 'POST /api/schedules' in js
     finally:
         proxy.shutdown()
         proxy.server_close()

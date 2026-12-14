@@ -10,6 +10,11 @@ POST /jobs                      {"query": str, "profile": "quick|wide|very_deep"
 GET  /jobs?limit=N
 GET  /jobs/<id>                 status + coverage note
 GET  /jobs/<id>/results         videos and comments stored by this run
+GET  /schedules?limit=N         saved searches and actual configured provenance
+POST /schedules                 create a saved search using configured provenance
+POST /schedules/<id>/enabled    {"enabled": bool}
+POST /schedules/<id>/run        enqueue one manual run
+GET  /schedules/<id>/history    run journal with counts and errors
 GET  /evidence/<type>/<id>      evidence rows for a video or comment
 GET  /findings?topic=...        findings with their cited evidence
 """
@@ -27,6 +32,7 @@ from urllib.parse import parse_qs, urlparse
 from .async_runner import JobQueueFull, JobRunner, UnknownJob
 from .jobs import job_report
 from .repository import Repository
+from .schedules import MAX_HISTORY_LIMIT, MAX_SAVED_SEARCHES
 from .sources import SEARCH_PROFILES, SourceAdapter
 
 AdapterFactory = Callable[[], SourceAdapter]
@@ -72,13 +78,18 @@ def make_handler(
             self._send(code, {"error": message})
 
         def _body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError as exc:
+                raise ValueError("invalid Content-Length") from exc
+            if length < 0 or length > 16 * 1024:
+                raise ValueError("request body must be at most 16384 bytes")
             if not length:
                 return {}
             raw = self.rfile.read(length)
             try:
                 data = json.loads(raw)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                 raise ValueError(f"invalid JSON body: {exc}") from exc
             if not isinstance(data, dict):
                 raise ValueError("JSON body must be an object")
@@ -96,6 +107,23 @@ def make_handler(
             try:
                 if parts == ["health"]:
                     return self._send(200, {"status": "ok", "counts": repo.counts()})
+
+                if parts == ["schedules"]:
+                    limit = int(qs.get("limit", [str(MAX_SAVED_SEARCHES)])[0])
+                    return self._send(
+                        200,
+                        {"schedules": runner.list_saved_searches(limit=limit)},
+                    )
+
+                if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "history":
+                    search_id = int(parts[1])
+                    limit = int(qs.get("limit", ["20"])[0])
+                    if not 1 <= limit <= MAX_HISTORY_LIMIT:
+                        raise ValueError(f"limit must be an integer from 1 to {MAX_HISTORY_LIMIT}")
+                    history = runner.saved_search_history(search_id, limit=limit)
+                    if history is None:
+                        return self._error(404, "saved search not found")
+                    return self._send(200, history)
 
                 if parts == ["jobs"]:
                     limit = int(qs.get("limit", ["50"])[0])
@@ -129,6 +157,81 @@ def make_handler(
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if parsed.path.rstrip("/") == "/schedules":
+                try:
+                    body = self._body()
+                except ValueError as exc:
+                    return self._error(400, str(exc))
+                allowed = {"query", "profile", "interval_seconds", "enabled"}
+                unknown = sorted(set(body) - allowed)
+                if unknown:
+                    return self._error(400, f"unsupported schedule fields: {unknown}")
+                query = body.get("query")
+                profile = body.get("profile", "quick")
+                interval = body.get("interval_seconds")
+                enabled = body.get("enabled", True)
+                if not isinstance(query, str):
+                    return self._error(400, "query must be a string")
+                if not isinstance(profile, str) or profile not in SEARCH_PROFILES:
+                    return self._error(400, f"profile must be one of {sorted(SEARCH_PROFILES)}")
+                if isinstance(interval, bool) or not isinstance(interval, int):
+                    return self._error(400, "interval_seconds must be an integer")
+                if not isinstance(enabled, bool):
+                    return self._error(400, "enabled must be a boolean")
+                try:
+                    schedule = runner.create_saved_search(
+                        query=query,
+                        profile=profile,
+                        interval_seconds=interval,
+                        enabled=enabled,
+                    )
+                    # Creation always binds source/provenance to this runner's
+                    # configured adapter; callers cannot supply either value.
+                    schedule["configured_adapter_match"] = True
+                except ValueError as exc:
+                    return self._error(400, str(exc))
+                return self._send(201, {"schedule": schedule})
+
+            schedule_parts = [part for part in parsed.path.split("/") if part]
+            if len(schedule_parts) == 3 and schedule_parts[0] == "schedules":
+                try:
+                    search_id = int(schedule_parts[1])
+                except ValueError:
+                    return self._error(400, "schedule id must be a positive integer")
+                if schedule_parts[2] == "enabled":
+                    try:
+                        body = self._body()
+                    except ValueError as exc:
+                        return self._error(400, str(exc))
+                    if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+                        return self._error(400, "body must contain only a boolean enabled field")
+                    try:
+                        schedule = runner.toggle_saved_search(search_id, enabled=body["enabled"])
+                    except ValueError as exc:
+                        status = 404 if "not found" in str(exc).lower() else 400
+                        return self._error(status, str(exc))
+                    return self._send(200, {"schedule": schedule})
+
+                if schedule_parts[2] == "run":
+                    try:
+                        job = runner.run_saved_search(search_id)
+                        status = runner.status(job.job_id)
+                    except JobQueueFull as exc:
+                        return self._send(429, {"error": str(exc)})
+                    except ValueError as exc:
+                        code = 404 if "not found" in str(exc).lower() else 400
+                        return self._error(code, str(exc))
+                    return self._send(
+                        202,
+                        {
+                            **job.as_dict(),
+                            "execution": "background",
+                            "source": status["source"],
+                            "provenance": status["provenance"],
+                            "note": status["note"],
+                        },
+                    )
+
             if parsed.path.startswith("/jobs/") and parsed.path.endswith("/cancel"):
                 parts = [part for part in parsed.path.split("/") if part]
                 if len(parts) != 3:
