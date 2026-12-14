@@ -12,7 +12,7 @@ from agents_tiktok.comment_backfill import (
     TikTokCommentBackfill,
     is_public_tiktok_video_id,
 )
-from agents_tiktok.models import VideoRecord
+from agents_tiktok.models import CommentRecord, VideoRecord
 from agents_tiktok.repository import Repository
 
 VIDEO_ID = "7106594312292453675"
@@ -749,3 +749,72 @@ def test_cli_requires_explicit_live_flag():
         build_parser().parse_args(["comment-backfill"])
     args = build_parser().parse_args(["comment-backfill", "--live"])
     assert args.live is True
+
+
+def test_page_ingestion_batches_new_comments_and_preserves_existing_upserts(
+    conn, tmp_path, monkeypatch
+):
+    _seed_video(conn, VIDEO_ID)
+    repo = Repository(conn)
+    prior_run = repo.start_run("tiktok", "fixture", "very_deep")
+    video_id = conn.execute(
+        "SELECT id FROM video WHERE source = ? AND source_id = ?", ("tiktok", VIDEO_ID)
+    ).fetchone()[0]
+    prior = repo.upsert_comment(
+        video_id,
+        CommentRecord(source_id="existing", text="old text", author="old", like_count=1, raw={"old": True}),
+    )
+    repo.add_evidence(
+        run_id=prior_run,
+        object_type="comment",
+        object_id=prior.object_id,
+        source="tiktok",
+        source_url=f"https://www.tiktok.com/@_/video/{VIDEO_ID}",
+        quote="old text",
+        locator="comment:existing",
+    )
+
+    page = {
+        "comments": [_comment("existing"), _comment("new-1"), _comment("new-2")],
+        "cursor": 20,
+        "has_more": 0,
+    }
+    original_upsert_comment = Repository.upsert_comment
+    upserted_source_ids = []
+
+    def track_existing_upsert(repository, stored_video_id, comment):
+        upserted_source_ids.append(comment.source_id)
+        return original_upsert_comment(repository, stored_video_id, comment)
+
+    monkeypatch.setattr(Repository, "upsert_comment", track_existing_upsert)
+    client = FakePages({(VIDEO_ID, 0): page})
+    report = TikTokCommentBackfill(
+        conn,
+        client,
+        limits=_limits(),
+        checkpoint_path=tmp_path / "bulk-page.json",
+        sleep=lambda _seconds: None,
+    ).run()
+
+    assert report.status == "succeeded"
+    assert report.comments_accepted == 3
+    assert report.comments_inserted == 2
+    assert report.comments_updated == 1
+    assert report.comments_unchanged == 0
+    assert report.evidence_created == 4  # video + all three comments for this run
+    assert upserted_source_ids == ["existing"]
+
+    rows = {
+        row["source_id"]: row
+        for row in conn.execute("SELECT source_id, text, like_count, raw_json FROM comment").fetchall()
+    }
+    assert rows["existing"]["text"] == "comment existing"
+    assert json.loads(rows["existing"]["raw_json"])["opaque"] == {"kept": True}
+    assert set(rows) == {"existing", "new-1", "new-2"}
+    current_evidence = conn.execute(
+        "SELECT object_type, source, source_url, locator FROM evidence WHERE run_id = ? ORDER BY id",
+        (report.run_id,),
+    ).fetchall()
+    assert len(current_evidence) == 4
+    assert sum(row["object_type"] == "video" for row in current_evidence) == 1
+    assert all(row["source"] == "tiktok" and VIDEO_ID in row["source_url"] for row in current_evidence)
