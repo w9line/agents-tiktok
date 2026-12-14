@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -132,7 +133,11 @@ class UrllibJsonTransport:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            # Keep urllib's environment proxy routing while explicitly enforcing
+            # certificate and hostname checks for this request.
+            with urllib.request.urlopen(
+                request, timeout=timeout, context=ssl.create_default_context()
+            ) as response:
                 body = response.read()
         except urllib.error.HTTPError as exc:
             retryable = exc.code == 429 or exc.code >= 500
