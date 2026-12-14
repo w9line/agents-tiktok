@@ -4,7 +4,6 @@ import http.client
 import json
 import sqlite3
 import urllib.error
-
 from email.message import Message
 
 import pytest
