@@ -47,6 +47,11 @@ Guarantees
   recorded with a bounded error and the durable checkpoint; transient errors
   (including truncated reads such as ``IncompleteRead`` and dropped connections
   such as ``RemoteDisconnected``/connection reset) retry with bounded backoff.
+* **Malformed payloads are isolated**: a page whose ``comments`` field is not a
+  list is a recorded failure for that page only. Nothing from it is inserted;
+  the reply thread or video is skipped and the run continues with remaining
+  queued work. The run finishes as ``partial`` with failures in its report and
+  provenance instead of aborting the job.
 
 The API client is injectable (:class:`CommentPageFetcher` / ``client=``) so all
 tests run fully offline.
@@ -315,6 +320,10 @@ class BackfillReport:
     elapsed_seconds: float
     checkpoint_path: str
     errors: list[str]
+    invalid_pages: int = 0
+    failed_videos: list[str] | None = None
+    failed_replies: list[dict[str, Any]] | None = None
+    payload_failures: list[dict[str, Any]] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -338,9 +347,14 @@ class BackfillReport:
             "elapsed_seconds": round(self.elapsed_seconds, 3),
             "checkpoint_path": self.checkpoint_path,
             "errors": self.errors,
+            "invalid_pages": self.invalid_pages,
+            "failed_videos": list(self.failed_videos or []),
+            "failed_replies": list(self.failed_replies or []),
+            "payload_failures": list(self.payload_failures or []),
             "coverage_note": (
                 "Bounded public comment backfill (top-level comments plus queued reply "
-                "threads); not a claim of complete TikTok coverage."
+                "threads); skipped malformed pages are reported in errors/failed_videos; "
+                "not a claim of complete TikTok coverage."
             ),
         }
 
@@ -665,13 +679,36 @@ class TikTokCommentBackfill:
                 }
                 if not isinstance(raw_comments, list):
                     reason = "comments field was not a list"
-                    state["errors"].append(f"video {video_id} cursor {cursor}: {reason}")
+                    error_text = (
+                        f"video {video_id} reply parent {parent_id} cursor {cursor}: {reason}"
+                        if is_reply
+                        else f"video {video_id} cursor {cursor}: {reason}"
+                    )
+                    state["errors"].append(error_text)
+                    state["invalid_pages"] += 1
+                    failure = {
+                        "kind": "reply" if is_reply else "top",
+                        "video_id": video_id,
+                        "parent_id": parent_id,
+                        "cursor": cursor,
+                        "reason": reason,
+                    }
+                    state["payload_failures"].append(failure)
                     trace["error"] = reason
+                    if raw_comments is not None:
+                        trace["returned"] = "invalid"
                     self._append_trace(state, trace)
-                    error_text = reason
-                    checkpoint("invalid_payload")
-                    status = "failed"
-                    break
+                    if is_reply:
+                        state["failed_replies"].append(
+                            {"video_id": video_id, "parent_id": parent_id, "cursor": cursor}
+                        )
+                        state["reply_queue"].pop(0)
+                    else:
+                        if video_id not in state["failed_videos"]:
+                            state["failed_videos"].append(video_id)
+                        self._advance_video(state)
+                    checkpoint()
+                    continue
                 has_more = bool(payload.get("has_more"))
                 next_cursor = _safe_cursor(payload.get("cursor"), cursor)
 
@@ -814,6 +851,10 @@ class TikTokCommentBackfill:
             ),
             checkpoint_path=str(self._checkpoint_path),
             errors=list(state.get("errors", [])),
+            invalid_pages=int(state.get("invalid_pages", 0)),
+            failed_videos=list(state.get("failed_videos", [])),
+            failed_replies=list(state.get("failed_replies", [])),
+            payload_failures=list(state.get("payload_failures", [])),
         )
 
     def _video_done(self, state: dict[str, Any]) -> bool:
@@ -835,9 +876,9 @@ class TikTokCommentBackfill:
         error_text: str | None,
     ) -> tuple[str, str | None]:
         if reason == "videos_exhausted":
-            # A request failure from an earlier interrupted attempt is retained
-            # in the checkpoint for audit, but a completed resume is successful.
-            status = "succeeded"
+            # A completed traversal is still partial if malformed pages were
+            # skipped; their durable provenance remains in the checkpoint.
+            status = "partial" if int(state.get("invalid_pages", 0)) else "succeeded"
         elif status == "succeeded":
             status = "partial"  # hit a hard limit before processing everything
         state["status"] = "complete"
@@ -1050,6 +1091,10 @@ def _new_state(signature: str, candidates: list[str], run_id: int | None) -> dic
         "page_trace": [],
         "last_request_unix": None,
         "errors": [],
+        "invalid_pages": 0,
+        "failed_videos": [],
+        "failed_replies": [],
+        "payload_failures": [],
         "stop_reason": None,
         "run_id": run_id,
     }
@@ -1068,6 +1113,11 @@ def _normalize_state(state: dict[str, Any]) -> None:
         state["video_accepted"] = {}
     if not isinstance(state.get("seen_comment_ids"), list):
         state["seen_comment_ids"] = []
+    if not isinstance(state.get("invalid_pages"), int):
+        state["invalid_pages"] = 0
+    for key in ("errors", "failed_videos", "failed_replies", "payload_failures"):
+        if not isinstance(state.get(key), list):
+            state[key] = []
 
 
 def _durable(state: dict[str, Any]) -> dict[str, Any]:
@@ -1204,6 +1254,10 @@ def _public_progress(state: dict[str, Any], limits: BackfillLimits) -> dict[str,
             "api_attempts": int(state["api_attempts"]),
             "elapsed_seconds": float(state["elapsed_seconds"]),
             "errors": list(state.get("errors", [])),
+            "invalid_pages": int(state.get("invalid_pages", 0)),
+            "failed_videos": list(state.get("failed_videos", [])),
+            "failed_replies": list(state.get("failed_replies", [])),
+            "payload_failures": list(state.get("payload_failures", [])),
         },
         "limits": limits.as_dict(),
         "stop_reason": state.get("stop_reason"),

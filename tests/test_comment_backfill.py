@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 import urllib.error
+from email.message import Message
 
 import pytest
 
@@ -749,3 +750,169 @@ def test_cli_requires_explicit_live_flag():
         build_parser().parse_args(["comment-backfill"])
     args = build_parser().parse_args(["comment-backfill", "--live"])
     assert args.live is True
+
+
+def test_resume_old_checkpoint_without_payload_failure_fields(conn, tmp_path):
+    _seed_video(conn, VIDEO_ID)
+    checkpoint = tmp_path / "legacy-checkpoint.json"
+    client = FakePages(
+        {
+            (VIDEO_ID, 0): {
+                "comments": [_comment("legacy-resume")],
+                "cursor": 20,
+                "has_more": 0,
+            }
+        },
+        failure=urllib.error.HTTPError("https://tiktok.invalid", 403, "blocked", Message(), None),
+    )
+    limits = _limits()
+    first_report = TikTokCommentBackfill(
+        conn,
+        client,
+        limits=limits,
+        checkpoint_path=checkpoint,
+        sleep=lambda _seconds: None,
+    ).run()
+    assert first_report.status == "failed"
+
+    # Model a checkpoint written before payload-failure fields were introduced.
+    legacy = json.loads(checkpoint.read_text())
+    for key in ("invalid_pages", "failed_videos", "failed_replies", "payload_failures"):
+        legacy.pop(key, None)
+    checkpoint.write_text(json.dumps(legacy))
+    assert "invalid_pages" not in json.loads(checkpoint.read_text())
+
+    report = TikTokCommentBackfill(
+        conn,
+        client,
+        limits=limits,
+        checkpoint_path=checkpoint,
+        sleep=lambda _seconds: None,
+    ).run()
+
+    assert report.status == "succeeded"
+    assert report.comments_accepted == 1
+    assert report.invalid_pages == 0
+    assert report.failed_videos == []
+    assert report.failed_replies == []
+    assert report.payload_failures == []
+    assert client.calls == [(VIDEO_ID, 0, 20), (VIDEO_ID, 0, 20)]
+    assert [row[0] for row in conn.execute("SELECT source_id FROM comment").fetchall()] == [
+        "legacy-resume"
+    ]
+    saved = json.loads(checkpoint.read_text())
+    assert saved["invalid_pages"] == 0
+    assert saved["payload_failures"] == []
+
+
+
+def test_non_list_top_level_comments_skip_video_and_continue_with_partial_provenance(conn, tmp_path):
+    later_video_id = "7106594312292453676"
+    _seed_video(conn, VIDEO_ID)
+    _seed_video(conn, later_video_id)
+    client = FakePages(
+        {
+            (VIDEO_ID, 0): {"comments": {"unexpected": "object"}, "cursor": 20, "has_more": 1},
+            (later_video_id, 0): {
+                "comments": [_comment("20001")],
+                "cursor": 20,
+                "has_more": 0,
+            },
+        }
+    )
+    checkpoint = tmp_path / "malformed-top.json"
+
+    report = TikTokCommentBackfill(
+        conn,
+        client,
+        limits=_limits(),
+        checkpoint_path=checkpoint,
+        sleep=lambda _seconds: None,
+    ).run()
+
+    assert report.status == "partial"
+    assert report.stop_reason == "videos_exhausted"
+    assert report.api_pages == 2
+    assert report.comments_accepted == 1
+    assert report.invalid_pages == 1
+    assert report.failed_videos == [VIDEO_ID]
+    assert report.failed_replies == []
+    assert report.payload_failures == [
+        {
+            "kind": "top",
+            "video_id": VIDEO_ID,
+            "parent_id": None,
+            "cursor": 0,
+            "reason": "comments field was not a list",
+        }
+    ]
+    assert "comments field was not a list" in report.errors[0]
+    assert client.calls == [(VIDEO_ID, 0, 20), (later_video_id, 0, 20)]
+    assert [row[0] for row in conn.execute("SELECT source_id FROM comment").fetchall()] == ["20001"]
+    run = Repository(conn).get_run(report.run_id)
+    assert run is not None
+    assert run["status"] == "partial"
+    assert run["meta"]["backfill_summary"]["summary"]["invalid_pages"] == 1
+    assert run["meta"]["backfill_summary"]["summary"]["failed_videos"] == [VIDEO_ID]
+    saved = json.loads(checkpoint.read_text())
+    assert saved["status"] == "complete"
+    assert saved["payload_failures"] == report.payload_failures
+
+
+def test_non_list_reply_comments_skip_thread_and_continue_queued_work(conn, tmp_path):
+    later_video_id = "7106594312292453676"
+    _seed_video(conn, VIDEO_ID)
+    _seed_video(conn, later_video_id)
+    client = FakePages(
+        {
+            (VIDEO_ID, 0): {
+                "comments": [_comment("30001", reply_total=1), _comment("30002", reply_total=1)],
+                "cursor": 20,
+                "has_more": 0,
+            },
+            (later_video_id, 0): {
+                "comments": [_comment("30003")],
+                "cursor": 20,
+                "has_more": 0,
+            },
+        },
+        replies={
+            (VIDEO_ID, "30001", 0): {"comments": "not-a-list", "cursor": 20, "has_more": 1},
+            (VIDEO_ID, "30002", 0): {
+                "comments": [_comment("r-30002", parent="30002")],
+                "cursor": 20,
+                "has_more": 0,
+            },
+        },
+    )
+
+    report = TikTokCommentBackfill(
+        conn,
+        client,
+        limits=_limits(),
+        checkpoint_path=tmp_path / "malformed-reply.json",
+        sleep=lambda _seconds: None,
+    ).run()
+
+    assert report.status == "partial"
+    assert report.api_pages == 4
+    assert report.comments_accepted == 4
+    assert report.invalid_pages == 1
+    assert report.failed_videos == []
+    assert report.failed_replies == [{"video_id": VIDEO_ID, "parent_id": "30001", "cursor": 0}]
+    assert report.payload_failures == [
+        {
+            "kind": "reply",
+            "video_id": VIDEO_ID,
+            "parent_id": "30001",
+            "cursor": 0,
+            "reason": "comments field was not a list",
+        }
+    ]
+    assert client.reply_calls == [(VIDEO_ID, "30001", 0, 20), (VIDEO_ID, "30002", 0, 20)]
+    ids = {row[0] for row in conn.execute("SELECT source_id FROM comment").fetchall()}
+    assert ids == {"30001", "30002", "r-30002", "30003"}
+    run = Repository(conn).get_run(report.run_id)
+    assert run is not None
+    assert run["status"] == "partial"
+    assert run["meta"]["backfill_summary"]["summary"]["failed_replies"] == report.failed_replies
