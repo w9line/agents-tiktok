@@ -170,6 +170,55 @@ def test_read_only_search_returns_sanitized_dtos_and_caps_results(tmp_path):
         stop_ui(conn, server, thread)
 
 
+def test_public_text_redacts_emails_and_formatted_phones_preserving_numeric_facts(tmp_path):
+    db_path = tmp_path / "contact-text.sqlite3"
+    conn = connect(db_path)
+    init_db(conn)
+    repo = Repository(conn)
+    video = repo.upsert_video(
+        VideoRecord(
+            source="tiktok",
+            source_id="contact-text",
+            url="https://www.tiktok.com/video/1",
+            author="private",
+            description=(
+                "Contact alice@example.com or jane.doe+tips@example.co.uk; "
+                "phone +1 (415) 555-2671, +44 20 7946 0958, +33 6 12 34 56 78, "
+                "0049 30 1234 5678, (020) 7946-0958, or 415-555-2671. "
+                "Facts: 2025, 2023-2026, 10,000 users, 3.14 average, and 42 reports."
+            ),
+        )
+    )
+    repo.upsert_comment(
+        video.object_id,
+        CommentRecord(
+            source_id="contact-comment",
+            text="Contact +61 2 1234 5678 or person@example.au; 2026 reports, 7 devices.",
+            author="private",
+        ),
+    )
+    conn.close()
+
+    readonly = open_readonly(db_path)
+    try:
+        result = search_corpus(readonly, "Contact")
+        assert result["count"] == 1
+        description = result["results"][0]["description"]
+        assert description.count("[email скрыт]") == 2
+        assert description.count("[телефон скрыт]") == 6
+        assert "alice@example.com" not in description
+        assert "jane.doe+tips@example.co.uk" not in description
+        assert "+44 20 7946 0958" not in description
+        assert "Facts: 2025, 2023-2026, 10,000 users, 3.14 average, and 42 reports." in description
+
+        comment = result["results"][0]["comment_snippets"][0]
+        assert "[email скрыт]" in comment and "person@example.au" not in comment
+        assert "[телефон скрыт]" in comment and "+61 2 1234 5678" not in comment
+        assert "2026 reports, 7 devices." in comment
+    finally:
+        readonly.close()
+
+
 def test_public_path_has_no_mutations_admin_routes_or_generic_proxy(tmp_path):
     db_path = tmp_path / "corpus.sqlite3"
     make_corpus(db_path, count=1)

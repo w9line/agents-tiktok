@@ -34,6 +34,19 @@ MAX_QUERY_SECONDS = 2.0
 MAX_TRACKED_IPS = 10_000
 HANDLE_PATTERN = re.compile("@[A-Za-z0-9._]{2,24}")
 URL_PATTERN = re.compile("https?://[^ ]+", re.IGNORECASE)
+EMAIL_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}(?![A-Za-z0-9_-])"
+)
+INTERNATIONAL_PHONE_PATTERN = re.compile(
+    r"(?<!\w)(?:\+\d{1,3}|00\d{1,3})(?:[ .()-]*\d){7,12}(?!\w)"
+)
+FORMATTED_PHONE_PATTERN = re.compile(
+    r"(?<!\w)(?:\(\d{2,5}\)[ .-]?\d{3,4}[ .-]?\d{3,4}"
+    r"|\d{3}[ .-]\d{3}[ .-]\d{4}"
+    r"|\d{2}[ .-]\d{4}[ .-]\d{4}"
+    r"|\d{3}[ .-]\d{4}[ .-]\d{4})(?!\w)"
+)
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -62,8 +75,11 @@ def _clean_text(value: Any, limit: int) -> str:
     text = "" if value is None else str(value)
     text = text[:MAX_SEARCH_FIELD_CHARS]
     text = CONTROL_CHARS.sub(" ", text)
-    text = HANDLE_PATTERN.sub("@[скрыто]", text)
     text = URL_PATTERN.sub("[ссылка скрыта]", text)
+    text = EMAIL_PATTERN.sub("[email скрыт]", text)
+    text = INTERNATIONAL_PHONE_PATTERN.sub("[телефон скрыт]", text)
+    text = FORMATTED_PHONE_PATTERN.sub("[телефон скрыт]", text)
+    text = HANDLE_PATTERN.sub("@[скрыто]", text)
     return text[:limit]
 
 

@@ -34,7 +34,7 @@ Search constraints:
 - At most 60 search requests per minute per TCP peer IP (in-memory, per process); forwarded-IP headers are ignored. A reverse proxy therefore shares this application-level bucket; add an edge per-client limit if needed.
 - HTTP handler concurrency is capped at 32; request queue is 16; socket timeout is 10 seconds.
 
-The public DTO is explicitly constructed and contains only a sanitized description, publication time, match categories, up to three matching comment texts, and an optional URL. Author fields, source/internal IDs, evidence IDs, raw payloads, and run metadata are not queried for serialization. `@handles` and HTTP(S) links inside text are redacted. A TikTok link is returned only for the userless `/video/<digits>` URL form; ordinary `@handle/video/<id>` URLs are omitted to avoid exposing account handles.
+The public DTO is explicitly constructed and contains only a sanitized description, publication time, match categories, up to three matching comment texts, and an optional URL. Author fields, source/internal IDs, evidence IDs, raw payloads, and run metadata are not queried for serialization. `@handles`, HTTP(S) links, email addresses, and recognizable international or conventionally formatted phone numbers inside text are redacted. Phone scrubbing intentionally avoids bare digit sequences and ordinary short numeric facts; unusual or unformatted phone numbers may not be recognized. A TikTok link is returned only for the userless `/video/<digits>` URL form; ordinary `@handle/video/<id>` URLs are omitted to avoid exposing account handles.
 
 ## Collection and deployment boundary
 
