@@ -201,6 +201,17 @@ fixture HTTP mode uses local data; when `serve --live` is selected, the
 background job uses the configured live browser/index fallback; its result is
 still bounded and may be partial/unavailable, never a completeness claim.
 
+## Optional local OCR
+
+`ocr-local` extracts timestamped on-screen text from an existing local video; it does not fetch URLs or call TikTok. Install the project and run:
+
+```bash
+uv pip install -e . --python .venv/bin/python
+.venv/bin/ocr-local ./media/video.mp4 --frames 8 --lang rus
+```
+
+The frame count is capped at 32 (default 8), input at 256 MiB, and duration at 15 minutes. `ffmpeg`, `ffprobe`, and an installed local Tesseract engine are required. The default language is English; choose installed Tesseract language data with `--lang` (for example `rus` or `eng+rus`). JSON output includes a UTC generation timestamp, backend, sampled frame timestamps/text and any per-frame errors; fatal errors are JSON on stderr. FFmpeg input protocols are restricted to local-file/data protocols, including for playlist inputs.
+
 ## Optional local speech-to-text
 
 `transcribe-local` processes only a caller-supplied local audio/video file. It requires `--model-path` to point to an existing local faster-whisper model directory; model names are not resolved, model weights are never downloaded, and TikTok URLs are not fetched. Install the optional backend and provide the path to a model already present on disk:

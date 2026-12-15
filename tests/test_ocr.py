@@ -153,6 +153,43 @@ class TestBackendDiscovery:
         assert not ok
         assert reason
 
+    def test_tesseract_binary_reports_missing_language_data(self, monkeypatch):
+        def fake_run(command, **_kwargs):
+            if command[-1] == "--version":
+                return subprocess.CompletedProcess(command, 0, stdout="tesseract 5.5.4", stderr="")
+            if command[-1] == "--list-langs":
+                return subprocess.CompletedProcess(
+                    command, 0, stdout='List of available languages:\neng\n', stderr=""
+                )
+            pytest.fail(f"unexpected Tesseract command: {command}")
+
+        monkeypatch.setattr(ocr, "_run", fake_run)
+        backend = ocr.TesseractBinaryBackend(executable="/fake/tesseract", lang="rus")
+
+        ok, reason = backend.available()
+
+        assert not ok
+        assert "language data missing: rus" in reason
+
+    def test_ocr_video_rejects_unavailable_explicit_backend(self, tmp_path: Path, monkeypatch):
+        video = tmp_path / "local.mp4"
+        video.write_bytes(b"video")
+
+        class UnavailableBackend:
+            name = "missing-russian-data"
+
+            def available(self) -> tuple[bool, str]:
+                return False, "Tesseract language data missing: rus"
+
+            def recognize(self, _image_path: str | Path) -> tuple[str, float | None]:
+                pytest.fail("must not recognize with unavailable backend")
+                raise AssertionError("unavailable backend must not recognize")
+
+        monkeypatch.setattr(ocr, "_get_extractor", lambda **_kwargs: pytest.fail("must not extract"))
+
+        with pytest.raises(ocr.OcrError, match="language data missing: rus"):
+            ocr.ocr_video(video, n_frames=2, backend=UnavailableBackend())
+
     def test_pick_backend_raises_with_reasons_when_no_tesseract(self, monkeypatch):
         monkeypatch.setattr(ocr.shutil, "which", lambda *a, **k: None)
         monkeypatch.setattr(ocr, "_PytesseractBackend", lambda *a, **k: _UnusableBackend())

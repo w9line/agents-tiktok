@@ -14,6 +14,7 @@ stt = ["faster-whisper>=1.0,<2"]
 
 [project.scripts]
 agents-tiktok = "agents_tiktok.__main__:main"
+ocr-local = "agents_tiktok.ocr_cli:main"
 
 [build-system]
 requires = ["hatchling"]
