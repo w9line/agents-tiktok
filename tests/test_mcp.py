@@ -398,7 +398,7 @@ def test_index_candidate_results_suppress_citations_and_reject_malformed_metadat
         assert video is not None
         raw = json.loads(video["raw_json"])
         raw["index_candidate_import"] = {
-            "source_video_url": {"token": "nested-video-url-secret"},
+            "source_video_url": "https://www.tiktok.com/@fixture/video/1234567890123456789?token=INDEX_VIDEO_QUERY_SECRET#INDEX_VIDEO_FRAGMENT_SECRET",
             "index_observations": [
                 {
                     "verified": False,
@@ -406,7 +406,7 @@ def test_index_candidate_results_suppress_citations_and_reject_malformed_metadat
                     "snippet_unverified": "Safe indexed snippet",
                     "query": "safe query",
                     "retrieval_source": "web_search_index",
-                    "result_url": "https://search.example/results?q=safe",
+                    "result_url": "https://search.example/results?q=safe&api_key=INDEX_RESULT_QUERY_SECRET#INDEX_RESULT_FRAGMENT_SECRET",
                 },
                 {
                     "verified": False,
@@ -443,7 +443,8 @@ def test_index_candidate_results_suppress_citations_and_reject_malformed_metadat
         )
         conn.execute(
             "UPDATE evidence SET source = 'web_search_index', quote = ?, "
-            "source_url = 'https://www.tiktok.com/@fixture/video/1234567890123456789' "
+            "source_url = 'https://www.tiktok.com/@fixture/video/1234567890123456789"
+            "?token=INDEX_EVIDENCE_QUERY_SECRET#INDEX_EVIDENCE_FRAGMENT_SECRET' "
             "WHERE run_id = ? AND object_type = 'video' AND object_id = ?",
             ("LEAKED_INDEX_CITATION_SECRET", job_id, video["id"]),
         )
@@ -459,8 +460,8 @@ def test_index_candidate_results_suppress_citations_and_reject_malformed_metadat
         assert len(result_video["unverified_index_observations"]) == 1
         observation = result_video["unverified_index_observations"][0]
         assert observation["quote"] == "Safe indexed snippet"
-        assert observation["source_url"] == "https://search.example/results?q=safe"
-        assert observation["video_url"].startswith("https://www.tiktok.com/")
+        assert observation["source_url"] == "https://search.example/results"
+        assert observation["video_url"] == "https://www.tiktok.com/@fixture/video/1234567890123456789"
         assert len(result_video["citations"]) == 1
         citation = result_video["citations"][0]
         assert citation["verification_status"] == "unverified_index_observation"
@@ -477,7 +478,12 @@ def test_index_candidate_results_suppress_citations_and_reject_malformed_metadat
         for secret in (
             "LEAKED_INDEX_DESCRIPTION_SECRET",
             "LEAKED_INDEX_CITATION_SECRET",
-            "nested-video-url-secret",
+            "INDEX_VIDEO_QUERY_SECRET",
+            "INDEX_VIDEO_FRAGMENT_SECRET",
+            "INDEX_RESULT_QUERY_SECRET",
+            "INDEX_RESULT_FRAGMENT_SECRET",
+            "INDEX_EVIDENCE_QUERY_SECRET",
+            "INDEX_EVIDENCE_FRAGMENT_SECRET",
             "nested-title-secret",
             "oversized-snippet-secret",
             "oversized-query-secret",
@@ -485,6 +491,84 @@ def test_index_candidate_results_suppress_citations_and_reject_malformed_metadat
             "http-url-secret",
             "credential-url-secret",
             "nested-source-secret",
+        ):
+            assert secret not in encoded
+    finally:
+        server.close()
+        conn.close()
+
+
+def test_mcp_strips_query_and_fragment_secrets_from_every_url_output(tmp_path: Path, fixture_path: Path):
+    from agents_tiktok.provenance import fixture_adapter
+
+    db_path = tmp_path / "mcp-url-secrets.sqlite3"
+    conn = connect(db_path)
+    init_db(conn)
+    adapter = fixture_adapter(str(fixture_path))
+    runner = JobRunner(str(db_path), adapter.factory, adapter=adapter, max_concurrency=1, job_timeout=3)
+    server = MCPServer(conn, adapter, runner)
+    safe_url = "https://www.tiktok.com/@fixture/video/1234567890123456789"
+    video_secret_url = safe_url + "?token=VIDEO_QUERY_SECRET#VIDEO_FRAGMENT_SECRET"
+    evidence_secret_url = safe_url + "?api_key=EVIDENCE_QUERY_SECRET#EVIDENCE_FRAGMENT_SECRET"
+    try:
+        def structured(request_id: int, name: str, arguments: dict) -> dict:
+            response = server.handle(_call(request_id, name, arguments))
+            assert response is not None
+            return response["result"]["structuredContent"]
+
+        started = server.handle(_call(1, "start_search", {"query": "delivery evidence"}))
+        job_id = started["result"]["structuredContent"]["job_id"]
+        assert runner.wait_idle(timeout=3)
+        initial = structured(2, "get_job_results", {"job_id": job_id})
+        video = initial["videos"][0]
+        comment = video["comments"][0]
+        conn.execute("UPDATE video SET url = ? WHERE id = ?", (video_secret_url, video["id"]))
+        conn.execute(
+            "UPDATE evidence SET source_url = ? WHERE object_type = 'video' AND object_id = ?",
+            (evidence_secret_url, video["id"]),
+        )
+        conn.execute(
+            "UPDATE evidence SET source_url = ? WHERE object_type = 'comment' AND object_id = ?",
+            (evidence_secret_url, comment["id"]),
+        )
+        conn.commit()
+
+        job_results = structured(3, "get_job_results", {"job_id": job_id})
+        result_video = job_results["videos"][0]
+        result_comment = result_video["comments"][0]
+        assert result_video["url"] == safe_url
+        assert result_comment["citations"][0]["source_url"] == safe_url
+
+        corpus = structured(4, "get_corpus", {"query": "Works fine in Kazan"})
+        match = corpus["matching_comments"][0]
+        assert match["video_url"] == safe_url
+        assert match["citations"][0]["source_url"] == safe_url
+
+        video_evidence = structured(5, "get_evidence", {"object_type": "video", "object_id": video["id"]})
+        assert video_evidence["object"]["url"] == safe_url
+        assert video_evidence["evidence"][0]["source_url"] == safe_url
+        comment_evidence = structured(
+            6,
+            "get_evidence",
+            {"object_type": "comment", "object_id": comment["id"]},
+        )
+        assert comment_evidence["object"]["video_url"] == safe_url
+        assert comment_evidence["evidence"][0]["source_url"] == safe_url
+
+        encoded = json.dumps(
+            {
+                "job_results": job_results,
+                "corpus": corpus,
+                "video_evidence": video_evidence,
+                "comment_evidence": comment_evidence,
+            },
+            ensure_ascii=False,
+        )
+        for secret in (
+            "VIDEO_QUERY_SECRET",
+            "VIDEO_FRAGMENT_SECRET",
+            "EVIDENCE_QUERY_SECRET",
+            "EVIDENCE_FRAGMENT_SECRET",
         ):
             assert secret not in encoded
     finally:

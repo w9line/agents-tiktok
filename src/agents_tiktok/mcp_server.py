@@ -20,7 +20,7 @@ import sqlite3
 import sys
 from collections.abc import Callable
 from typing import Any, TextIO
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from .async_runner import JobQueueFull, JobRunner
 from .jobs import job_report
@@ -110,7 +110,13 @@ def _safe_https_url(value: Any, *, tiktok_only: bool = False) -> str | None:
         return None
     if tiktok_only and ascii_host not in _INDEX_VIDEO_HOSTS:
         return None
-    return value
+    safe_path = parsed.path or "/"
+    return urlunsplit(("https", ascii_host, safe_path, "", ""))
+
+
+def _safe_video_url(value: Any, source: Any) -> str | None:
+    """Return a query/fragment-free video URL, restricted to TikTok for TikTok records."""
+    return _safe_https_url(value, tiktok_only=source == "tiktok")
 
 
 def _index_text(value: Any, maximum: int, *, required: bool = False) -> str | None:
@@ -208,9 +214,7 @@ def _citation(conn: sqlite3.Connection, evidence: dict[str, Any]) -> dict[str, A
         "object_id": evidence.get("object_id"),
         "run_id": evidence.get("run_id"),
         "source": evidence.get("source"),
-        "source_url": (
-            _safe_https_url(evidence.get("source_url")) if imported_index else evidence.get("source_url")
-        ),
+        "source_url": _safe_https_url(evidence.get("source_url")),
         "quote": None if imported_index else evidence.get("quote"),
         "locator": None if imported_index else evidence.get("locator"),
         "captured_at": evidence.get("captured_at"),
@@ -336,7 +340,7 @@ def _agent_job_results(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
             "id": video_id,
             "source": video["source"],
             "source_id": video["source_id"],
-            "url": _safe_https_url(video["url"], tiktok_only=True) if imported_index else video["url"],
+            "url": _safe_video_url(video["url"], video["source"]),
             "description": None if imported_index else video["description"],
             "published_at": video["published_at"],
             "collection_status": run["status"],
@@ -442,7 +446,7 @@ def _safe_comment_match(conn: sqlite3.Connection, comment: dict[str, Any]) -> di
         "video_id": comment["video_id"],
         "video_source": comment["video_source"],
         "video_source_id": comment["video_source_id"],
-        "video_url": comment["video_url"],
+        "video_url": _safe_video_url(comment["video_url"], comment.get("video_source")),
         "parent_source_id": comment["parent_source_id"],
         "quote": comment["text"],
         "text": comment["text"],
@@ -972,6 +976,13 @@ class MCPServer:
                 ).fetchone()
                 if row is not None:
                     object_info = dict(row)
+            if object_info is not None:
+                if object_type == "video":
+                    object_info["url"] = _safe_video_url(object_info.get("url"), object_info.get("source"))
+                else:
+                    object_info["video_url"] = _safe_video_url(
+                        object_info.get("video_url"), object_info.get("video_source")
+                    )
             return {
                 "object_type": object_type,
                 "object_id": object_id,
