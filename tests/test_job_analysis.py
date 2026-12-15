@@ -248,6 +248,131 @@ def test_systemone_provider_is_wired_to_job_storage_and_distinct_prompt_version(
     assert meta["prompt_version"] == SYSTEMONE_PROMPT_VERSION
 
 
+def test_jev_provider_runs_through_job_wiring_with_injected_transport(conn, monkeypatch):
+    from agents_tiktok.model_adapters import JevTypedDecisionAdapter, ModelRequestError
+
+    class FakeJevTransport:
+        def __init__(self):
+            self.calls = []
+            self.responses = [
+                {
+                    "model": "jev-1.14.0",
+                    "answers": [
+                        {
+                            "type": "choice",
+                            "name": "relevance",
+                            "choice": "relevant",
+                            "confidence": 0.93,
+                        }
+                    ],
+                    "usage": {"total_tokens": 100},
+                },
+                {
+                    "model": "jev-1.14.0",
+                    "answers": [{"type": "refusal", "name": "relevance"}],
+                    "usage": {"total_tokens": 80},
+                },
+                ModelRequestError("model endpoint returned HTTP 503", retryable=False),
+                {
+                    "model": "jev-1.14.0",
+                    "answers": [
+                        {
+                            "type": "choice",
+                            "name": "relevance",
+                            "choice": "not_relevant",
+                            "confidence": 0.87,
+                        }
+                    ],
+                    "usage": {"total_tokens": 90},
+                },
+            ]
+
+        def post_json(self, url, payload, headers, timeout):
+            self.calls.append((url, payload, headers, timeout))
+            response = self.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    transport = FakeJevTransport()
+    real_from_env = JevTypedDecisionAdapter.from_env.__func__
+
+    def from_env_with_fake_transport(cls, *, transport=None, environ=None):
+        assert transport is None
+        return real_from_env(cls, transport=fake_transport, environ=environ)
+
+    fake_transport = transport
+    monkeypatch.setenv("COMMENT_ANALYSIS_PROVIDER", "jev")
+    monkeypatch.setenv("JEV_DECISIONS_URL", "https://jev-gateway.test/v1/decisions")
+    monkeypatch.setenv("JEV_MODEL", "jev-prod-alias")
+    monkeypatch.setenv("JEV_API_KEY_ENV", "UNUSED_TEST_JEV_KEY")
+    monkeypatch.delenv("UNUSED_TEST_JEV_KEY", raising=False)
+    monkeypatch.setenv("MODEL_RETRY_ATTEMPTS", "1")
+    monkeypatch.setenv("MODEL_RETRY_BACKOFF_SECONDS", "0")
+    monkeypatch.setattr(JevTypedDecisionAdapter, "from_env", classmethod(from_env_with_fake_transport))
+
+    outcome = run_job(conn, FixtureAdapter(), query="TinyShop app feedback")
+
+    assert outcome.status == "succeeded"
+    assert len(transport.calls) == 4
+    rows = conn.execute(
+        "SELECT ca.*, c.source_id, e.object_id AS evidence_object_id, e.run_id AS evidence_run_id, "
+        "e.object_type AS evidence_object_type "
+        "FROM comment_analysis ca JOIN comment c ON c.id = ca.comment_id "
+        "JOIN evidence e ON e.id = ca.source_evidence_id WHERE ca.run_id = ? ORDER BY c.id",
+        (outcome.run_id,),
+    ).fetchall()
+    assert len(rows) == 4
+    assert {row["source_id"] for row in rows} == {"root", "reply1", "reply2", "orphan-reply"}
+    assert all(row["provider"] == "jev-typed" for row in rows)
+    assert all(row["model"] == "jev-prod-alias" for row in rows)
+    assert all(row["prompt_version"] == "comment-relevance-recall-v1" for row in rows)
+    assert all(row["evidence_object_id"] == row["comment_id"] for row in rows)
+    assert all(row["evidence_run_id"] == outcome.run_id for row in rows)
+    assert all(row["evidence_object_type"] == "comment" for row in rows)
+    by_source = {row["source_id"]: row for row in rows}
+    assert by_source["root"]["status"] == "analyzed"
+    assert by_source["root"]["decision"] == "relevant"
+    assert by_source["root"]["confidence"] == 0.93
+    assert by_source["root"]["raw_response_json"] is not None
+    assert by_source["root"]["raw_input_json"] is not None
+    assert "TinyShop app feedback" in by_source["root"]["raw_input_json"]
+    assert by_source["reply1"]["status"] == "analyzed"
+    assert by_source["reply1"]["decision"] == "insufficient_context"
+    assert by_source["reply1"]["confidence"] is None
+    assert by_source["reply2"]["status"] == "error"
+    assert by_source["reply2"]["decision"] is None
+    assert "HTTP 503" in by_source["reply2"]["error"]
+    assert by_source["reply2"]["raw_response_json"] is None
+    assert by_source["orphan-reply"]["status"] == "analyzed"
+    assert by_source["orphan-reply"]["decision"] == "not_relevant"
+    assert by_source["orphan-reply"]["confidence"] == 0.87
+
+    for url, payload, headers, _ in transport.calls:
+        assert url == "https://jev-gateway.test/v1/decisions"
+        assert payload["model"] == "jev-prod-alias"
+        assert set(payload) == {"model", "input", "questions"}
+        assert headers == {}
+
+    meta = job_report(conn, outcome.run_id)["run"]["meta"]["comment_analysis"]
+    assert meta["status"] == "partial"
+    assert meta["provider"] == "jev-typed"
+    assert meta["model"] == "jev-prod-alias"
+    assert meta["prompt_version"] == "comment-relevance-recall-v1"
+    assert meta["comments_total"] == 4
+    assert meta["comments_analyzed"] == 3
+    assert meta["comments_error"] == 1
+    result_comments = _run_results(conn, outcome.run_id)["videos"][0]["comments"]
+    assert len(result_comments) == 4
+    assert all(len(comment["analysis"]) == 1 for comment in result_comments)
+    assert all(comment["evidence_ids"] for comment in result_comments)
+    result_by_text = {comment["text"]: comment for comment in result_comments}
+    assert result_by_text["TinyShop"]["analysis"][0]["decision"] == "relevant"
+    assert result_by_text["works?"]["analysis"][0]["decision"] == "insufficient_context"
+    assert result_by_text["idk"]["analysis"][0]["status"] == "error"
+    assert result_by_text["also short"]["analysis"][0]["decision"] == "not_relevant"
+
+
 def test_analysis_is_disabled_unless_provider_is_explicitly_selected(conn, monkeypatch):
     monkeypatch.delenv("COMMENT_ANALYSIS_PROVIDER", raising=False)
     # Endpoint/model configuration alone must not opt collection into inference.
