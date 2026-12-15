@@ -103,7 +103,10 @@ def probe_duration(video_path: str | Path, ffprobe_path: str = "ffprobe") -> flo
 
     Raises :class:`OcrError` if ffprobe is missing or the probe fails entirely.
     """
-    r = _run([ffprobe_path, "-v", "error", "-show_entries", "format=duration",
+    # Explicitly limit FFmpeg's input protocols: even a local playlist file can
+    # otherwise reference remote media. OCR accepts local files only.
+    r = _run([ffprobe_path, "-protocol_whitelist", "file,pipe,crypto,data",
+              "-v", "error", "-show_entries", "format=duration",
               "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)])
     if r.returncode != 0:
         raise OcrError(f"ffprobe failed ({r.returncode}): {r.stderr.strip() or r.stdout.strip()}")
@@ -131,7 +134,8 @@ def extract_frame(video_path: str | Path, timestamp_s: float, out_png: str | Pat
         raise OcrError(f"frame timestamp must be finite and non-negative, got {timestamp_s!r}")
     out = Path(out_png)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [ffmpeg_path, "-y", "-ss", f"{timestamp_s:.3f}", "-i", str(video_path),
+    cmd = [ffmpeg_path, "-nostdin", "-protocol_whitelist", "file,pipe,crypto,data",
+           "-y", "-ss", f"{timestamp_s:.3f}", "-i", str(video_path),
            "-frames:v", "1", str(out)]
     try:
         r = _run(cmd)
@@ -212,6 +216,24 @@ class TesseractBinaryBackend:
             return False, str(e)
         if r.returncode != 0:
             return False, f"tesseract --version failed ({r.returncode}): {r.stderr.strip()}"
+        try:
+            language_result = _run([exe, "--list-langs"], timeout=30)
+        except OcrError as e:
+            return False, str(e)
+        if language_result.returncode != 0:
+            return False, f"tesseract --list-langs failed ({language_result.returncode})"
+        available_languages = {
+            line.strip()
+            for line in language_result.stdout.splitlines()
+            if line.strip()
+            and all(char.isascii() and (char.isalnum() or char == "_") for char in line.strip())
+        }
+        requested_languages = self.lang.split("+")
+        if any(not language for language in requested_languages):
+            return False, "Tesseract language codes must not be empty"
+        missing_languages = sorted(set(requested_languages) - available_languages)
+        if missing_languages:
+            return False, f"Tesseract language data missing: {', '.join(missing_languages)}"
         return True, ""
 
     def recognize(self, image_path: str | Path) -> tuple[str, float | None]:
@@ -306,7 +328,13 @@ def ocr_video(video_path: str | Path, *,
         raise OcrError("n_frames must be an integer >= 2")
     if not video_path.strip() or not Path(video_path).is_file():
         raise OcrError(f"video_path must name an existing local file: {video_path!r}")
-    b = backend or pick_backend(binary=binary)
+    if backend is None:
+        b = pick_backend(binary=binary)
+    else:
+        b = backend
+        available, reason = b.available()
+        if not available:
+            raise OcrError(reason or f"OCR backend unavailable: {b.name}")
     extractor = _get_extractor(ffmpeg_path=ffmpeg_path)
 
     duration = None
