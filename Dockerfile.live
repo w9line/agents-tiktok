@@ -94,6 +94,9 @@ USER root
 RUN pip install --no-cache-dir 'pytest>=8.0' 'ruff>=0.5'
 COPY tests ./tests
 COPY ui ./ui
+# Offline unit tests import these two operator scripts directly; keep the
+# test image scoped to the modules tests need, not the live smoke helpers.
+COPY scripts/import_index_candidates.py scripts/merge_corpus.py ./scripts/
 RUN chmod -R a+rX /app
 USER 10001:10001
 CMD ["python", "-m", "pytest", "-q"]
