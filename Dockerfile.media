@@ -1,0 +1,138 @@
+# agents-tiktok OPTIONAL MEDIA runtime image (opt-in, separate from the default
+# fixture runtime and the live browser runtime).
+#
+# This target installs the real local OCR/STT prerequisites the project's
+# optional extraction paths actually call:
+#   - ffmpeg + ffprobe (frame/audio extraction used by src/agents_tiktok/ocr.py
+#     and src/agents_tiktok/stt.py)
+#   - tesseract-ocr with the eng and rus language data packs, used by
+#     src/agents_tiktok/ocr.py TesseractBinaryBackend
+#   - a pinned faster-whisper (CTranslate2) backend, used by
+#     src/agents_tiktok/stt.py when an explicit local model directory is given
+#
+# Hard rules:
+#   * NO model weights are baked into this image. The faster-whisper model is
+#     read from a read-only bind mount at /models/faster-whisper-base. Mount
+#     the existing local cache snapshot:
+#       docker run ... -v <snapshot-or-model-dir>:/models/faster-whisper-base:ro
+#   * No secrets, no proxy credentials, no live service wiring.
+#   * Runtime runs as non-root (uid 10001) and is read-only capable; the only
+#     writable paths are /data (SQLite) and a bounded /tmp tmpfs.
+#   * Image builds may access the network for apt/pip; the built image must
+#     load the mounted model with no network (verified offline).
+#
+# Pin discipline: base image digest (same as Dockerfile.live), pinned
+# bookworm/trixie apt versions resolved at build time, and pinned
+# faster-whisper. Bump deliberately and re-run scripts/test-container-media.sh.
+
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS media-base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    AGENTS_TIKTOK_DB=/data/corpus.sqlite3 \
+    # Never consult the network for model files at runtime. The STT path uses
+    # an explicit local filesystem path, never a model registry name.
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    HF_DATASETS_OFFLINE=1 \
+    TIKTOK_PROFILE_DIR=/home/agents/.cache/agents-tiktok/browser-profile \
+    # Tolerate slow package mirrors for the large pinned wheels: the PyPI
+    # download for av/ctranslate2 can trickle at well under 100 kB/s, so the
+    # per-read timeout must be generous. Retries stay bounded.
+    PIP_DEFAULT_TIMEOUT=900 \
+    PIP_RETRIES=5
+
+WORKDIR /app
+
+# System OCR/STT prerequisites.
+# Debian slim has no Tesseract, language data or ffmpeg; install only the
+# minimal packages required (no recommends) and drop apt lists afterwards.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        tesseract-ocr \
+        tesseract-ocr-eng \
+        tesseract-ocr-rus \
+    && rm -rf /var/lib/apt/lists/*
+
+# Runtime Python code. Fixtures/tests are NOT copied into this target.
+COPY pyproject.toml README.md ./
+COPY src ./src
+
+# Install the base package (stdlib-only) then the pinned optional STT backend.
+# faster-whisper==1.2.1 pulls CTranslate2 and its runtime deps; pinning the
+# top-level version keeps the backend reproducible while letting pip resolve
+# compatible wheels. No model weights are downloaded here.
+#
+# av is pinned explicitly. faster-whisper 1.2.1 declares only `av>=11`, and
+# av 19.x dropped the `metadata_errors` keyword that faster-whisper passes to
+# av.open(), so an unpinned resolve produces an image whose STT fails at the
+# first real transcode. av 12.3.0 keeps the keyword and matches the
+# CPython-3.12 manylinux wheel; bump it together with faster-whisper only
+# after an offline transcribe-local run on real media.
+RUN pip install --no-cache-dir . \
+    && pip install --no-cache-dir "faster-whisper==1.2.1" "av==12.3.0" \
+    && python - <<'PY'
+# Fail the build if the real prerequisites cannot be exercised at all.
+import importlib.metadata as md
+
+import faster_whisper
+import ctranslate2
+
+from agents_tiktok import ocr, stt  # import only; no model or engine is loaded here
+from agents_tiktok.ocr import TesseractBinaryBackend
+
+backend = TesseractBinaryBackend(lang="eng+rus")
+available, reason = backend.available()
+if not available:
+    raise SystemExit(f"Tesseract binary backend unavailable: {reason}")
+
+print("faster_whisper", faster_whisper.__version__, "ctranslate2", ctranslate2.__version__)
+print("faster-whisper import OK")
+print("tesseract binary backend:", available, backend.name)
+print("stt module import OK:", stt.SAMPLE_RATE_HZ)
+print("ocr module import OK:", ocr.OcrError.__name__)
+PY
+
+# Non-root runtime user. Model weights are mounted read-only, not copied.
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin --home-dir /home/agents agents \
+    && mkdir -p /data /models \
+    && chown -R 10001:10001 /data \
+    && chmod -R a+rX /app \
+    && chmod 0555 /models
+VOLUME ["/data"]
+
+# --- Dev/test target: offline pytest + media prerequisite checks. ---
+FROM media-base AS test
+USER root
+RUN pip install --no-cache-dir 'pytest>=8.0' 'ruff>=0.5'
+COPY tests ./tests
+COPY ui ./ui
+COPY scripts/import_index_candidates.py scripts/merge_corpus.py scripts/live-mcp-smoke.py scripts/verify-live-db.py ./scripts/
+RUN chmod -R a+rX /app
+USER 10001:10001
+CMD ["python", "-m", "pytest", "-q"]
+
+# --- Media runtime: the default final stage. ---
+# No model weights are present in the image; mount a local model directory
+# read-only at /models/faster-whisper-base to enable local STT.
+#
+# This stage is a CLI tool image, not a long-running server: tests/fixtures are
+# deliberately not copied here, so there is no fixture-backed API to serve.
+# Invoke the existing local-only commands explicitly, for example:
+#   docker run --rm --network none --read-only \
+#     --tmpfs /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001 \
+#     -v <model-dir>:/models/faster-whisper-base:ro \
+#     -v <media-dir>:/media:ro \
+#   agents-tiktok:media-runtime-5b15136 \
+#     transcribe-local /media/clip.webm \
+#       --model-path /models/faster-whisper-base
+#   docker run ... agents-tiktok:media-runtime-5b15136 \
+#     python -m agents_tiktok.ocr_cli /media/clip.webm --frames 8 --lang eng+rus
+# (the `ocr-local` console script is installed in the same environment).
+# With no arguments the image prints its command help and exits non-zero
+# instead of starting a broken fixture server.
+FROM media-base AS media
+USER 10001:10001
+ENTRYPOINT ["python", "-m", "agents_tiktok"]
+CMD ["--help"]

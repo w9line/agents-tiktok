@@ -43,6 +43,7 @@ USER root
 RUN pip install --no-cache-dir 'pytest>=8.0'
 COPY tests ./tests
 COPY ui ./ui
+COPY scripts/import_index_candidates.py scripts/merge_corpus.py scripts/live-mcp-smoke.py scripts/verify-live-db.py ./scripts/
 RUN chmod -R a+rX /app
 USER 10001:10001
 CMD ["python", "-m", "pytest", "-q"]
